@@ -271,19 +271,37 @@ the same view in the app. `subject` is one of:
 - `journey`: a date or trip ids, legs numbered in order;
 - `line`: an OSM relation (section) from `line_history`, the planned line dashed, its stops
   coloured by evidence (got on/off, stopped, passed only, never) with a legend;
-- `stations`: station ids, coloured by visit level.
+- `stations`: station ids, coloured by visit level (unvisited ones drawn too, since that is
+  the question).
+
+**A diagram, not a map.** No background at all: the lines, the user's visited stations, a scale
+bar and a legend on a plain canvas. Orientation comes from station names, and the user's own
+stations are the names that mean something to them. No tiles, no place-name dataset, no region
+geometry: nothing external that can be slow, down, or need terms checked. (A prototype on
+public OSM data, 2026-11-29, compared this with `Region.Geometry` outlines and with raster
+tiles. Outlines failed at every scale — OSM admin boundaries include territorial waters, so
+coasts sit far out at sea, and at city scale the view is one blank province. Tiles helped only
+at city scale. The bare diagram read well at country, province, city and journey scale.)
+
+- **Which stations are drawn:** visited stations (`StationVisit`) on or near the drawn lines.
+  At country scale only the labelled ones get a dot; closer in, every visited station does.
+- **Which get a label**, greedily by rank, as long as the label does not collide with one
+  already placed (four candidate positions around the dot): got on/off (`EntryExit`, bold,
+  open dot) first, then stations where several drawn routes meet, then the rest. At country
+  scale only the first two groups are labelled.
+- **Journey:** stations carry their times ("Arnhem Centraal 09:51 / 10:01"), legs are numbered.
+- **Size follows the subject:** the canvas takes the subject's aspect ratio within the size
+  budget (a long east–west journey gets 900×450, not a mostly empty 800×600).
 
 Rendering is in-process with SixLabors.ImageSharp.Drawing, which `ImagesController` already uses
 for the map badge (fonts via `FontLoader`): Web Mercator projection fitted to the bounds,
-NetTopologySuite to simplify geometry to the pixel size. The **basemap is drawn from OVDB's own
-data** — the `Region.Geometry` outlines of the countries and provinces in view, lightly filled —
-so no third-party tile server is involved: no tile-policy questions, no extra latency, and
-nothing that can go down. A raster basemap (a configurable tile URL with a disk cache and
-attribution) is a later option if outlines turn out too sparse.
+NetTopologySuite to simplify geometry to the pixel size, label collision boxes as in the
+prototype.
 
-Sizes: 800×600 by default, at most 1600×1200. An image costs the model tokens in proportion to
-its area (800×600 ≈ 650), which is why the default is modest. Images are cached briefly by
-(user, subject, size, data version), so asking again is free.
+Sizes: about 480,000 pixels by default (800×600 or the subject's aspect ratio), at most four
+times that. An image costs the model tokens in proportion to its area (800×600 ≈ 650), which is
+why the default is modest. Images are cached briefly by (user, subject, size, data version), so
+asking again is free.
 
 ### MCP prompts
 
@@ -349,7 +367,8 @@ Two rules keep it that way:
 - Rate limits: the seventh uncached OSM call in a minute is a tool error with a wait time; a
   cache hit is not counted.
 - `render_map`: bounds fit the subject, an empty subject says so instead of drawing a blank map,
-  output stays within the size cap.
+  output stays within the size cap, no two labels overlap, an `EntryExit` station in view is
+  always labelled.
 - An end-to-end test over the SDK's in-memory transport: list tools, call `get_profile`.
 
 ## 12. Rollout
@@ -362,8 +381,3 @@ Two rules keep it that way:
    the change log.
 5. MCP prompts; production.
 6. Later: OAuth for claude.ai, then the network tools once `network-completion` is merged.
-
-## Open questions
-
-- Is a basemap of region outlines enough, or does `render_map` need raster tiles from the start?
-  Decide after seeing the first images.
