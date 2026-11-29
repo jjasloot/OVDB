@@ -1,0 +1,350 @@
+// The card is rendered here rather than in the profile page, so that the page shows nothing at
+// all when the feature is off. The header and list rows repeat the look of the profile's own
+// cards (the "Active sessions" one in particular); its styles do not reach into this component.
+:host {
+  display: block;
+}
+
+.mcp-card {
+  margin-bottom: 30px;
+
+  mat-card-header {
+    background-color: #f5f5f5;
+    padding: 16px;
+    margin: -16px -16px 16px -16px;
+
+    mat-card-title {
+      color: #333;
+      font-weight: 500;
+    }
+  }
+}
+
+.mcp-info {
+  display: flex;
+  align-items: flex-start;
+  background-color: #e3f2fd;
+  padding: 16px;
+  border-radius: 8px;
+  margin-bottom: 16px;
+  border-left: 4px solid #2196f3;
+
+  mat-icon {
+    color: #2196f3;
+    margin-right: 12px;
+    margin-top: 2px;
+    flex-shrink: 0;
+  }
+
+  .mcp-text {
+    flex: 1;
+
+    p {
+      margin: 0 0 8px 0;
+      line-height: 1.5;
+      color: #333;
+
+      &:last-child {
+        margin-bottom: 0;
+      }
+    }
+  }
+}
+
+.field-label {
+  display: block;
+  font-size: 12px;
+  font-weight: 500;
+  color: #666;
+  margin-bottom: 4px;
+}
+
+.mcp-endpoint {
+  margin-bottom: 16px;
+}
+
+// A value to copy, with its button. The value can also be selected by hand, in one click.
+.copy-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+
+  button {
+    flex-shrink: 0;
+  }
+}
+
+.copy-value {
+  flex: 1;
+  min-width: 0;
+  padding: 10px 12px;
+  background-color: #f5f5f5;
+  border: 1px solid rgba(0, 0, 0, 0.12);
+  border-radius: 4px;
+  font-family: 'Courier New', monospace;
+  font-size: 0.9rem;
+  line-height: 1.4;
+  color: #333;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+.loading-container {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 20px;
+
+  span {
+    color: #666;
+  }
+}
+
+.no-tokens {
+  text-align: center;
+  color: #666;
+  padding: 20px;
+  font-style: italic;
+  margin: 0;
+}
+
+.token-row {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  min-height: 72px;
+  padding: 12px 0;
+  box-sizing: border-box;
+}
+
+.token-icon {
+  flex-shrink: 0;
+  color: rgba(0, 0, 0, 0.54);
+}
+
+.token-details {
+  flex: 1;
+  min-width: 0;
+}
+
+.token-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  font-size: 16px;
+  line-height: 24px;
+}
+
+.token-name {
+  overflow-wrap: anywhere;
+}
+
+.scope-badge {
+  display: inline-block;
+  background-color: #607d8b;
+  color: white;
+  padding: 2px 8px;
+  border-radius: 12px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: nowrap;
+
+  &.scope-write {
+    background-color: #ef6c00;
+  }
+}
+
+.token-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  margin-top: 2px;
+  font-size: 12px;
+  color: #666;
+}
+
+.token-prefix {
+  font-family: 'Courier New', monospace;
+}
+
+.new-token-form {
+  margin-top: 16px;
+  padding: 16px;
+  background-color: #fafafa;
+  border-radius: 12px;
+  border: 1px solid rgba(0, 0, 0, 0.12);
+}
+
+.form-title {
+  margin: 0 0 12px 0;
+  font-size: 1rem;
+  font-weight: 500;
+  color: rgba(0, 0, 0, 0.87);
+}
+
+.form-row {
+  display: flex;
+  gap: 16px;
+  align-items: flex-start;
+  flex-wrap: wrap;
+}
+
+.name-field {
+  flex: 1;
+  min-width: 220px;
+}
+
+.create-button {
+  // Level with the input, which sits above the form field's hint line.
+  margin-top: 8px;
+  height: 40px;
+  white-space: nowrap;
+
+  mat-spinner {
+    margin-right: 8px;
+  }
+}
+
+.limit-reached {
+  margin: 0;
+  color: #666;
+  line-height: 1.5;
+}
+
+.created-panel {
+  margin-top: 16px;
+  padding: 16px;
+  background-color: #e8f5e8;
+  border-radius: 8px;
+  border-left: 4px solid #4caf50;
+
+  .copy-value {
+    background-color: #fff;
+  }
+
+  .field-label {
+    color: #333;
+  }
+}
+
+.created-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+  color: #333;
+
+  mat-icon {
+    color: #4caf50;
+    flex-shrink: 0;
+  }
+
+  strong {
+    overflow-wrap: anywhere;
+  }
+}
+
+.created-warning {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 12px 0 16px 0;
+  line-height: 1.5;
+  color: #333;
+
+  mat-icon {
+    color: #ef6c00;
+    flex-shrink: 0;
+  }
+}
+
+.created-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 16px;
+}
+
+@media (max-width: 600px) {
+  .form-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0;
+  }
+
+  .name-field {
+    min-width: 0;
+  }
+
+  .create-button {
+    width: 100%;
+  }
+
+  .created-actions button {
+    width: 100%;
+  }
+}
+
+:host-context(.dark-theme) {
+  .mcp-card mat-card-header {
+    background-color: rgba(0, 0, 0, 0.85);
+
+    mat-card-title {
+      color: rgba(255, 255, 255, 0.87);
+    }
+  }
+
+  .mcp-info {
+    background-color: rgba(33, 150, 243, 0.1);
+
+    .mcp-text p {
+      color: rgba(255, 255, 255, 0.87);
+    }
+  }
+
+  .field-label,
+  .loading-container span,
+  .no-tokens,
+  .token-meta,
+  .limit-reached {
+    color: rgba(255, 255, 255, 0.6);
+  }
+
+  .copy-value {
+    background-color: rgba(255, 255, 255, 0.05);
+    border-color: rgba(255, 255, 255, 0.12);
+    color: rgba(255, 255, 255, 0.87);
+  }
+
+  .token-icon {
+    color: rgba(255, 255, 255, 0.7);
+  }
+
+  .new-token-form {
+    background-color: rgba(255, 255, 255, 0.05);
+    border-color: rgba(255, 255, 255, 0.12);
+  }
+
+  .form-title {
+    color: rgba(255, 255, 255, 0.87);
+  }
+
+  .created-panel {
+    background-color: rgba(76, 175, 80, 0.1);
+
+    .copy-value {
+      background-color: rgba(0, 0, 0, 0.3);
+    }
+
+    .field-label {
+      color: rgba(255, 255, 255, 0.87);
+    }
+  }
+
+  .created-header,
+  .created-warning {
+    color: rgba(255, 255, 255, 0.87);
+  }
+}

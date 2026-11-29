@@ -1,7 +1,8 @@
 # OVDB MCP server — design
 
-Status: design, nothing built yet (2026-11-29). Reviewed against the code and the C# SDK
-(2.4.0) the same day; the review's changes are folded in.
+Status: **step 1 of the rollout (§12) is built** on branch `mcp-server` (2026-11-29): tokens,
+`/mcp`, and the four read-only tools. The rest is design. Reviewed against the code and the C#
+SDK (2.4.0); where building step 1 changed a detail, the text below says what was built.
 
 An [MCP](https://modelcontextprotocol.io) server inside `OV_DB` so an AI assistant (Claude Code,
 Claude Desktop, claude.ai) can answer questions about a user's travel, help plan trips against
@@ -53,7 +54,8 @@ services and the user's own data; it adds no new data source.
 **Personal access tokens**, per user, created and revoked on the profile page.
 
 - New table `McpTokens`: `Id`, `UserId`, `Name` (e.g. "Claude Code laptop"), `TokenHash`
-  (SHA-256; the token is shown once), `Prefix` (first 8 chars, to recognise it in the list),
+  (SHA-256; the token is shown once), `Prefix` (`ovdb_pat_` plus the first 8 characters of
+  the random part, to recognise it in the list),
   `CanWrite`, `CreatedAt`, `LastUsedAt` (updated at most once every few minutes, not on every
   call), `RevokedAt`.
 - Sent as `Authorization: Bearer ovdb_pat_…`. A separate authentication scheme (`"mcp"`) applies
@@ -73,15 +75,17 @@ services and the user's own data; it adds no new data source.
 The worry is not abuse (a token is personal) but a looping agent: the same query fifty times, or
 an Overpass call per stop. Three guards, each where the cost is — no per-tool-group machinery:
 
-- **HTTP, per token** — a new `"mcp"` policy next to the existing `"auth"` one, partitioned by
-  token id: 120 requests/minute, sliding window, no queue.
+- **HTTP, per token** — a new `"mcp"` policy next to the existing `"auth"` one: 120
+  requests/minute, sliding window, no queue. The rate limiter runs before authentication, so
+  the partition key is a hash of the `Authorization` header itself (one budget per token); a
+  request without one of our tokens shares its address's budget on its way to a 401.
 - **OSM, per user, inside `OsmLineService`** — 6 uncached Overpass-backed lookups a minute; cache
   hits are free. Because the limit lives in the service, the refusal comes back as a normal
   **tool error** ("OSM lookups are limited to 6 per minute; try again in 40 s"), which a model
   reads and respects — a transport-level 429 tends to make it retry blindly.
-- **Overpass concurrency.** `OverpassService` has endpoint fallback and cooldowns but no cap on
-  parallel requests; public instances give about two slots per client. A global
-  `SemaphoreSlim(2)` in `OverpassService` protects the web importer as much as the MCP server.
+- **Overpass concurrency.** Already there: `OverpassService` holds a global semaphore
+  (`Overpass:MaxConcurrentRequests`, 2 — about what a public instance gives one client), which
+  protects the web importer and will cover the OSM tools too. Nothing to add.
 
 And **query timeouts**: `query_trips` and `station_history` run with a 15 s command timeout and
 a 500-row cap, so one heavy filter cannot tie up the database.
@@ -121,6 +125,11 @@ a 500-row cap, so one heavy filter cannot tie up the database.
 - **Annotations**: read tools `readOnlyHint: true`; `prepare_*` are read-only too (they save
   only a pending change); `apply_change`/`undo_change` are `destructiveHint: true`.
 - **Language**: names in the user's `PreferredLanguage` where both exist (`Name`/`NameNL`).
+- **Tags are trip properties.** OVDB has one thing here, `RouteInstanceProperty` (a key with a
+  text value or a yes/no). So there is one `properties` filter (key, optional value) and one
+  `resolve` kind, `property` (`tag` is accepted as an alias) — no separate `tags`.
+- **Names on the wire are snake_case**, parameters and result fields alike. The SDK publishes a
+  tool parameter under its C# name, so the tool methods' parameters are snake_case in C# too.
 
 ## 5. Evidence: what OVDB can and cannot say about a station
 
@@ -129,8 +138,9 @@ several honest answers.
 
 | Source | What it says | Strength |
 | --- | --- | --- |
-| `StationVisit` with level `EntryExit` | The user got on or off here (first date, first trip) | Confirmed by the user |
-| `StationVisit` with level `Stopped` | A train the user was on stopped here (first date, first trip) | Confirmed by the user |
+| `StationVisit` with a first got-on/off date | The user got on or off here (first date, first trip) | Confirmed by the user |
+| `StationVisit` with only a first stopped date | A train the user was on stopped here (first date, first trip) | Confirmed by the user |
+| `StationVisit` with neither date | The user marked it visited; the level is not known yet | Confirmed, undated |
 | `StationTripMatcher`, `VisitEvidence.RouteEndpoint` | The trip's route starts or ends here (by name, or endpoint within 300 m) | Strong: on the platform |
 | `StationTripMatcher`, `VisitEvidence.Proximity` | The trip's line passes within 300 m | Weak: cannot tell stopping from passing through |
 | `StationTripMatcher.MatchStopsAsync` on OSM stop members, `VisitEvidence.Stopover` | A **planned** line's train calls here, per OSM | About the plan, not about the past |
@@ -140,8 +150,15 @@ used once, at import, to suggest stations, and are not stored per trip. So for a
 only passed a station, the server must say "passed, unknown whether it stopped" — unless the
 station's `StationVisit` names that trip as the first stopped or first entry/exit trip.
 
-Tools return these as separate fields (`visit`, `trips[].evidence`), never merged into one
-"visited" flag.
+Tools return these as separate fields, never merged into one flag: `visited` (`no`,
+`got_on_off`, `stopped` or `visited_undated` — the user's own record) and, per trip, `evidence`
+(`confirmed_got_on_off` / `confirmed_stopped` when the user's visit names that trip,
+`route_endpoint`, `passed_nearby`).
+
+The matcher's route index is built on first use (after a restart or a new route) and takes
+longer than a tool call should hold a connection. A tool that needs it asks the existing
+warm-up service to build it, waits up to 20 s, and otherwise answers "still building, ask again
+in a minute" as a tool error.
 
 ## 6. Writes: prepare, apply, undo
 
@@ -205,21 +222,24 @@ the description of the tool it governs — since not every client passes instruc
 
 ### Overview and lookup
 
-**`get_profile()`** — maps (id, guid, name, default, completed), the user's route types (name,
-colour, `IsTrain`), first and last trip date, trip count and km, tags and property keys in use,
-Träwelling connection state and last sync. One call and the model knows the user's vocabulary.
+**`get_profile()`** — maps (id, name, default, completed, link), the user's route types (id,
+name, colour, `is_train`), first and last trip date, trip, route and km totals, the property
+keys in use (with whether each is text or yes/no), station visits by level, Träwelling
+connection state and last sync. One call and the model knows the user's vocabulary.
 
-**`resolve(query, kind, near_lat?, near_lng?, limit?)`** — `kind` is `station`, `operator`,
-`route`, `region`, `map` or `tag`. Returns candidates with what tells them apart: country flag
-and region path for stations and regions, all `Operator.Names`, a route's from/to/line number
-and type, whether the user has visited a station.
+**`resolve(kind, query?, near_lat?, near_lng?, limit?)`** — `kind` is `station`, `operator`,
+`route`, `region`, `map` or `property`. Returns candidates with what tells them apart: country
+flag and region path for stations and regions, all `Operator.Names`, a route's ends, line number,
+type and trip count, whether (and at which level) the user has visited a station. Without a
+query it lists what there is, most used first; a station search takes a query, a position, or
+both.
 
 ### Analysis
 
 **`query_trips(filter, group_by?, metrics?, sort?, limit?)`** — the workhorse.
 - `filter`: `from`/`to` dates, `maps`, `route_types`, `operators`, `regions` (with sub-regions),
-  `stations` (a trip's route starts, ends or passes there; evidence per §5), `routes`,
-  `line_number`, `tags`, `properties` (key, optional value), `source` (`traewelling`/`manual`).
+  `stations` (at most 20; a trip's route starts, ends or passes there; evidence per §5),
+  `routes`, `line_number`, `properties` (key, optional value), `source` (`traewelling`/`manual`).
 - Without `group_by`: a list of trips (date, times, route, type, operator, km, delays, link).
 - With `group_by` — `year`, `month`, `weekday`, `hour`, `route_type`, `operator`, `country`,
   `region`, `route`, `line_number`: one row per group with `metrics` from `count`, `km`,
@@ -280,7 +300,7 @@ already has one.
 
 All return a pending change (§6). Write scope required.
 
-**`prepare_add_trip(route_id, date, start_time?, end_time?, tags?, properties?, extra_maps?)`** —
+**`prepare_add_trip(route_id, date, start_time?, end_time?, properties?, extra_maps?)`** —
 a trip on an existing route (one that is on the user's maps; `extra_maps` are the user's own).
 Times are clock-face times at the station. Goes through the same save path as
 `PUT api/routes/instances`. Undo deletes the trip, and reverts any station visits it marked.
@@ -442,6 +462,10 @@ Usable early, risky last: nothing existing is touched until step 4.
 1. **A read-only slice.** Tokens (table, scheme, profile page), `Mcp:Enabled`, the HTTP rate
    limit, `/mcp`, server instructions, and four tools: `get_profile`, `resolve`, `query_trips`,
    `station_history`. All new code. Use it from Claude Code against the dev database.
+   **Built** (`OV_DB/Mcp/`, `McpTokensController`, the profile page's token card, migration
+   `AddMcpTokens`), with tests, and exercised over HTTP against MariaDB with a small seeded
+   dataset. Not done yet: the evaluation questions below against a real travel history. Creating
+   a token with write access is refused until step 4.
 2. **The rest of the reads:** `get_journey`, `get_achievements`, `traewelling_inbox`,
    `render_map`.
 3. **OSM:** `OsmLineService` (controller switched over, behaviour unchanged), the Overpass

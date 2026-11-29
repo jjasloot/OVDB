@@ -14,6 +14,8 @@ public enum FeatureVisibility
 public interface IFeatureService
 {
     FeatureVisibility Achievements { get; }
+    /// <summary>The MCP server (<c>/mcp</c>) and its tokens. For everyone or no one: a deployment switch, not a per-user feature.</summary>
+    bool Mcp { get; }
     bool IsVisible(FeatureVisibility visibility, bool isAdmin);
 }
 
@@ -25,6 +27,8 @@ public interface IFeatureService
 public class FeatureService(IConfiguration configuration) : IFeatureService
 {
     public FeatureVisibility Achievements => Parse(configuration["Features:Achievements"]);
+
+    public bool Mcp => OV_DB.Mcp.McpSetup.IsEnabled(configuration);
 
     public bool IsVisible(FeatureVisibility visibility, bool isAdmin) => visibility switch
     {

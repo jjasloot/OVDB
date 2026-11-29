@@ -35,6 +35,7 @@ namespace OVDB_database.Database
         public DbSet<TrawellingInboxStatus> TrawellingInboxStatuses { get; set; }
         public DbSet<RefreshToken> RefreshTokens { get; set; }
         public DbSet<StationMergeIgnore> StationMergeIgnores { get; set; }
+        public DbSet<McpToken> McpTokens { get; set; }
 
         protected override void OnConfiguring(DbContextOptionsBuilder options)
         {
@@ -99,6 +100,14 @@ namespace OVDB_database.Database
                 entity.Property(e => e.DeviceInfo).HasMaxLength(500);
                 entity.HasOne(e => e.User)
                     .WithMany(u => u.RefreshTokens)
+                    .HasForeignKey(e => e.UserId)
+                    .OnDelete(DeleteBehavior.Cascade);
+            });
+
+            modelBuilder.Entity<McpToken>(entity =>
+            {
+                entity.HasOne(e => e.User)
+                    .WithMany()
                     .HasForeignKey(e => e.UserId)
                     .OnDelete(DeleteBehavior.Cascade);
             });

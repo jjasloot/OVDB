@@ -1,0 +1,524 @@
+#nullable enable
+using Microsoft.EntityFrameworkCore;
+using ModelContextProtocol;
+using ModelContextProtocol.Server;
+using OVDB_database.Database;
+using OVDB_database.Models;
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Linq;
+using System.Security.Claims;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace OV_DB.Mcp.Tools;
+
+#pragma warning disable IDE1006, CA1707 // snake_case tool parameters: see TripTools
+
+[McpServerToolType]
+public class OverviewTools(OVDBDatabaseContext dbContext, TripQueryService trips, McpLookups lookups)
+{
+    private static readonly string[] Kinds = ["station", "operator", "route", "region", "map", "property"];
+
+    [McpServerTool(Name = "get_profile", Title = "Travel profile", ReadOnly = true, Idempotent = true, OpenWorld = false)]
+    [Description(
+        "Start here. The user's vocabulary in one call: their maps and route types (with the ids the query_trips filter takes), " +
+        "how many trips they have and over which dates, the trip properties (tags) they use, how many stations they have " +
+        "visited, and whether Träwelling is connected. Trips are counted once each, even when they are on several maps.")]
+    public async Task<ProfileResult> GetProfile(ClaimsPrincipal? user, CancellationToken cancellationToken = default)
+    {
+        var userId = lookups.Begin(user);
+        var dutch = await lookups.PrefersDutchAsync(userId, cancellationToken);
+
+        var account = await dbContext.Users.AsNoTracking()
+            .Where(u => u.Id == userId)
+            .Select(u => new { u.TrawellingAccessToken, u.TrawellingUsername, u.TrawellingLastSweepAt, u.TraewellingLastReceivedAt })
+            .SingleOrDefaultAsync(cancellationToken)
+            ?? throw new McpException("This token's user no longer exists.");
+
+        var maps = await dbContext.Maps.AsNoTracking()
+            .Where(m => m.UserId == userId)
+            .OrderBy(m => m.OrderNr)
+            .Select(m => new { m.MapId, m.MapGuid, m.Name, m.NameNL, m.Default, m.Completed })
+            .ToListAsync(cancellationToken);
+        var types = await dbContext.RouteTypes.AsNoTracking()
+            .Where(t => t.UserId == userId)
+            .OrderBy(t => t.OrderNr)
+            .Select(t => new { t.TypeId, t.Name, t.NameNL, t.Colour, t.IsTrain })
+            .ToListAsync(cancellationToken);
+
+        var owned = dbContext.RouteInstances.AsNoTracking()
+            .Where(ri => ri.Route.RouteMaps.Any(rm => rm.Map.UserId == userId));
+        var tripCount = await owned.CountAsync(cancellationToken);
+        var first = await owned.MinAsync(ri => (DateTime?)ri.Date, cancellationToken);
+        var last = await owned.MaxAsync(ri => (DateTime?)ri.Date, cancellationToken);
+        var km = await owned.SumAsync(ri => ri.Route.OverrideDistance != null && ri.Route.OverrideDistance > 0
+            ? ri.Route.OverrideDistance.Value
+            : ri.Route.CalculatedDistance, cancellationToken);
+        var routeCount = await dbContext.Routes.AsNoTracking()
+            .CountAsync(r => r.RouteMaps.Any(rm => rm.Map.UserId == userId), cancellationToken);
+
+        var keys = await dbContext.RouteInstanceProperties.AsNoTracking()
+            .Where(p => p.RouteInstance.Route.RouteMaps.Any(rm => rm.Map.UserId == userId))
+            .GroupBy(p => p.Key)
+            .Select(g => new { Key = g.Key, Trips = g.Count(), YesNo = g.Count(p => p.Bool != null) })
+            .OrderByDescending(g => g.Trips)
+            .Take(50)
+            .ToListAsync(cancellationToken);
+
+        var visits = await dbContext.StationVisits.AsNoTracking()
+            .Where(v => v.UserId == userId)
+            .GroupBy(v => 1)
+            .Select(g => new
+            {
+                All = g.Count(),
+                GotOnOff = g.Count(v => v.FirstEntryExitDate != null),
+                Stopped = g.Count(v => v.FirstEntryExitDate == null && v.FirstStoppedDate != null)
+            })
+            .SingleOrDefaultAsync(cancellationToken);
+
+        var connected = !string.IsNullOrWhiteSpace(account.TrawellingAccessToken);
+        return new ProfileResult
+        {
+            Language = dutch ? "nl" : "en",
+            Maps = maps.Select(m => new ProfileMap
+            {
+                Id = m.MapId,
+                Name = McpLookups.Pick(dutch, m.Name, m.NameNL),
+                Default = m.Default ? true : null,
+                Completed = m.Completed ? true : null,
+                Link = lookups.MapLink(m.MapGuid)
+            }).ToList(),
+            RouteTypes = types.Select(t => new ProfileRouteType
+            {
+                Id = t.TypeId,
+                Name = McpLookups.Pick(dutch, t.Name, t.NameNL),
+                Colour = t.Colour,
+                IsTrain = t.IsTrain
+            }).ToList(),
+            Trips = new ProfileTrips
+            {
+                Count = tripCount,
+                Km = McpLookups.Km(km),
+                Routes = routeCount,
+                First = McpLookups.Day(first),
+                Last = McpLookups.Day(last)
+            },
+            PropertyKeys = keys.Count == 0 ? null : keys.Select(k => new ProfilePropertyKey
+            {
+                Key = k.Key,
+                Trips = k.Trips,
+                Kind = k.YesNo == k.Trips ? "yes/no" : k.YesNo == 0 ? "text" : "mixed"
+            }).ToList(),
+            Stations = new ProfileStations
+            {
+                Visited = visits?.All ?? 0,
+                GotOnOff = visits?.GotOnOff ?? 0,
+                StoppedOnly = visits?.Stopped ?? 0,
+                Undated = (visits?.All ?? 0) - (visits?.GotOnOff ?? 0) - (visits?.Stopped ?? 0)
+            },
+            Traewelling = new ProfileTraewelling
+            {
+                Connected = connected,
+                Username = connected ? account.TrawellingUsername : null,
+                LastSyncUtc = connected ? Utc(account.TrawellingLastSweepAt) : null,
+                LastReceivedUtc = connected ? Utc(account.TraewellingLastReceivedAt) : null
+            },
+            Counted = TripQueryService.CountingRule
+        };
+    }
+
+    [McpServerTool(Name = "resolve", Title = "Find by name", ReadOnly = true, Idempotent = true, OpenWorld = false)]
+    [Description(
+        "Turn a name into ids, before using them in query_trips or station_history. Returns candidates with what tells them " +
+        "apart: for a station its region and whether (and how) the user has visited it; for a region its path " +
+        "(country › province); for an operator all its spellings; for a route its line number, ends, type and trip count. " +
+        "Matching is case-insensitive on part of the name. Several matches is normal — pick by the details, or ask the user.")]
+    public async Task<ResolveResult> Resolve(
+        ClaimsPrincipal? user,
+        [Description("What to look for: station, operator, route (one of the user's own routes), region, map, or property (a trip property/tag key).")] string kind,
+        [Description("Name, or part of it. May be left out for every kind but station, to list what there is (most used first).")] string? query = null,
+        [Description("Stations only: latitude to search around. With near_lng, results are ordered by distance, and query may be left out to get the nearest stations.")] double? near_lat = null,
+        [Description("Stations only: longitude to search around.")] double? near_lng = null,
+        [Description("Most candidates to return. Default 10, at most 50.")] int? limit = null,
+        CancellationToken cancellationToken = default)
+    {
+        var userId = lookups.Begin(user);
+        var dutch = await lookups.PrefersDutchAsync(userId, cancellationToken);
+        var max = Math.Clamp(limit ?? 10, 1, 50);
+        var text = string.IsNullOrWhiteSpace(query) ? null : query.Trim();
+        var normalisedKind = kind?.Trim().ToLowerInvariant() switch
+        {
+            "tag" => "property",
+            var other => other
+        };
+
+        var result = new ResolveResult { Kind = normalisedKind ?? "", Query = text };
+        switch (normalisedKind)
+        {
+            case "station":
+                await StationsAsync(result, userId, text, near_lat, near_lng, max, dutch, cancellationToken);
+                break;
+            case "operator":
+                await OperatorsAsync(result, userId, text, max, cancellationToken);
+                break;
+            case "route":
+                await RoutesAsync(result, userId, text, max, dutch, cancellationToken);
+                break;
+            case "region":
+                await RegionsAsync(result, text, max, dutch, cancellationToken);
+                break;
+            case "map":
+                await MapsAsync(result, userId, text, max, dutch, cancellationToken);
+                break;
+            case "property":
+                await PropertiesAsync(result, userId, text, max, cancellationToken);
+                break;
+            default:
+                throw new McpException($"kind must be one of: {string.Join(", ", Kinds)}.");
+        }
+
+        result.Returned = result.Matches.Count;
+        if (result.Total == 0)
+        {
+            result.Hint = text == null
+                ? "Nothing to list."
+                : $"No {normalisedKind} matches '{text}'. Try a shorter part of the name, or its local spelling.";
+        }
+        else if (result.Total > result.Returned)
+        {
+            result.Hint = $"Showing {result.Returned} of {result.Total}. Use a longer query, or raise limit (max 50).";
+        }
+        return result;
+    }
+
+    private async Task StationsAsync(ResolveResult result, int userId, string? text, double? nearLat, double? nearLng, int max, bool dutch, CancellationToken cancellationToken)
+    {
+        var near = nearLat.HasValue && nearLng.HasValue;
+        if (nearLat.HasValue != nearLng.HasValue)
+        {
+            throw new McpException("Give both near_lat and near_lng, or neither.");
+        }
+        if (text == null && !near)
+        {
+            throw new McpException("A station search needs a query, or near_lat and near_lng for the nearest stations.");
+        }
+
+        var stations = dbContext.Stations.AsNoTracking().Where(s => !s.Hidden);
+        if (text != null)
+        {
+            stations = stations.Where(NameMatch.Contains<Station>(s => s.Name, text));
+        }
+        result.Total = await stations.CountAsync(cancellationToken);
+
+        if (near)
+        {
+            // Plain arithmetic rather than a spatial function: good enough to rank neighbours, and
+            // the same on every database.
+            double lat = nearLat!.Value, lng = nearLng!.Value;
+            var shrink = Math.Cos(lat * Math.PI / 180.0);
+            stations = stations.OrderBy(s => (s.Lattitude - lat) * (s.Lattitude - lat)
+                + (s.Longitude - lng) * shrink * ((s.Longitude - lng) * shrink));
+        }
+        else
+        {
+            var lowered = text!.ToLowerInvariant();
+            stations = stations
+                .OrderBy(s => s.Name.ToLower() == lowered ? 0 : s.Name.ToLower().StartsWith(lowered) ? 1 : 2)
+                .ThenBy(s => s.Name.Length)
+                .ThenBy(s => s.Name);
+        }
+
+        var page = await stations.Take(max)
+            .Select(s => new { s.Id, s.Name, s.Lattitude, s.Longitude, s.Special })
+            .ToListAsync(cancellationToken);
+        var ids = page.Select(s => s.Id).ToList();
+        var regionRows = await dbContext.Stations.AsNoTracking()
+            .Where(s => ids.Contains(s.Id))
+            .SelectMany(s => s.Regions, (s, region) => new { s.Id, RegionId = region.Id })
+            .ToListAsync(cancellationToken);
+        var stationRegions = regionRows.ToLookup(r => r.Id, r => r.RegionId);
+        var visits = await dbContext.StationVisits.AsNoTracking()
+            .Where(v => v.UserId == userId && ids.Contains(v.StationId))
+            .ToDictionaryAsync(v => v.StationId, cancellationToken);
+        var regions = await lookups.RegionsAsync(cancellationToken);
+
+        result.Matches = page.Select(s =>
+        {
+            var deepest = regions.Deepest(stationRegions[s.Id]);
+            var visit = visits.GetValueOrDefault(s.Id);
+            return new ResolveItem
+            {
+                Id = s.Id,
+                Name = s.Name,
+                Detail = deepest is { } region ? regions.Path(region, dutch) : null,
+                Flag = deepest is { } inRegion ? regions.Country(inRegion)?.Flag : null,
+                Lat = Math.Round(s.Lattitude, 5),
+                Lng = Math.Round(s.Longitude, 5),
+                DistanceKm = near ? Math.Round(Haversine(nearLat!.Value, nearLng!.Value, s.Lattitude, s.Longitude), 1) : null,
+                Visited = visit == null ? "no" : McpLookups.VisitLevel(visit),
+                Note = s.Special ? "special station (not counted in region totals)" : null
+            };
+        }).ToList();
+    }
+
+    private async Task OperatorsAsync(ResolveResult result, int userId, string? text, int max, CancellationToken cancellationToken)
+    {
+        // The names are one converted column, so they are matched in memory: there are hundreds of
+        // operators, not thousands.
+        var operators = await dbContext.Operators.AsNoTracking()
+            .Select(o => new { o.Id, o.Names })
+            .ToListAsync(cancellationToken);
+        var routesPer = (await trips.RouteOperatorsAsync(userId, cancellationToken))
+            .SelectMany(g => g.Select(operatorId => operatorId))
+            .GroupBy(id => id)
+            .ToDictionary(g => g.Key, g => g.Count());
+
+        var matching = operators
+            .Where(o => o.Names.Count > 0)
+            .Where(o => text == null ? routesPer.ContainsKey(o.Id) : o.Names.Any(n => NameMatch.Contains(n, text)))
+            .OrderByDescending(o => routesPer.GetValueOrDefault(o.Id))
+            .ThenBy(o => o.Names[0], StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        result.Total = matching.Count;
+        result.Matches = matching.Take(max).Select(o => new ResolveItem
+        {
+            Id = o.Id,
+            Name = o.Names[0],
+            OtherNames = o.Names.Count > 1 ? o.Names.Skip(1).ToList() : null,
+            Routes = routesPer.GetValueOrDefault(o.Id)
+        }).ToList();
+    }
+
+    private async Task RoutesAsync(ResolveResult result, int userId, string? text, int max, bool dutch, CancellationToken cancellationToken)
+    {
+        var routes = dbContext.Routes.AsNoTracking()
+            .Where(r => r.RouteMaps.Any(rm => rm.Map.UserId == userId));
+        if (text != null)
+        {
+            routes = routes.Where(NameMatch.AnyContains<Route>(text, r => r.Name, r => r.NameNL, r => r.From, r => r.To, r => r.LineNumber));
+        }
+        result.Total = await routes.CountAsync(cancellationToken);
+
+        var page = await routes
+            .OrderByDescending(r => r.RouteInstances.Count())
+            .ThenBy(r => r.Name)
+            .Take(max)
+            .Select(r => new
+            {
+                r.RouteId,
+                r.Name,
+                r.NameNL,
+                r.From,
+                r.To,
+                r.LineNumber,
+                TypeName = r.RouteType!.Name,
+                TypeNameNL = r.RouteType.NameNL,
+                Km = r.OverrideDistance != null && r.OverrideDistance > 0 ? r.OverrideDistance.Value : r.CalculatedDistance,
+                Trips = r.RouteInstances.Count(),
+                Last = r.RouteInstances.Max(ri => (DateTime?)ri.Date)
+            })
+            .ToListAsync(cancellationToken);
+
+        result.Matches = page.Select(r => new ResolveItem
+        {
+            Id = r.RouteId,
+            Name = McpLookups.Pick(dutch, r.Name, r.NameNL),
+            Detail = string.IsNullOrWhiteSpace(r.From) && string.IsNullOrWhiteSpace(r.To) ? null : $"{r.From} – {r.To}",
+            LineNumber = string.IsNullOrWhiteSpace(r.LineNumber) ? null : r.LineNumber,
+            Type = r.TypeName == null ? null : McpLookups.Pick(dutch, r.TypeName, r.TypeNameNL),
+            Km = McpLookups.Km(r.Km),
+            Trips = r.Trips,
+            LastTrip = McpLookups.Day(r.Last),
+            Link = lookups.RouteLink(r.RouteId)
+        }).ToList();
+    }
+
+    private async Task RegionsAsync(ResolveResult result, string? text, int max, bool dutch, CancellationToken cancellationToken)
+    {
+        var regions = await lookups.RegionsAsync(cancellationToken);
+        var matching = regions.All
+            .Where(r => text == null ? r.ParentId == null : NameMatch.Contains(r.Name, text) || NameMatch.Contains(r.NameNL, text))
+            .OrderBy(r => r.ParentId == null ? 0 : 1)
+            .ThenBy(r => McpLookups.Pick(dutch, r.Name, r.NameNL).Length)
+            .ThenBy(r => McpLookups.Pick(dutch, r.Name, r.NameNL), StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        result.Total = matching.Count;
+        result.Matches = matching.Take(max).Select(r => new ResolveItem
+        {
+            Id = r.Id,
+            Name = McpLookups.Pick(dutch, r.Name, r.NameNL),
+            Detail = r.ParentId == null ? null : regions.Path(r.Id, dutch),
+            Flag = regions.Country(r.Id)?.Flag,
+            Type = r.ParentId == null ? "country" : "region"
+        }).ToList();
+    }
+
+    private async Task MapsAsync(ResolveResult result, int userId, string? text, int max, bool dutch, CancellationToken cancellationToken)
+    {
+        var maps = dbContext.Maps.AsNoTracking().Where(m => m.UserId == userId);
+        if (text != null)
+        {
+            maps = maps.Where(NameMatch.AnyContains<Map>(text, m => m.Name, m => m.NameNL));
+        }
+        result.Total = await maps.CountAsync(cancellationToken);
+        var page = await maps.OrderBy(m => m.OrderNr).Take(max)
+            .Select(m => new { m.MapId, m.MapGuid, m.Name, m.NameNL, m.Default, Routes = m.RouteMaps.Count() })
+            .ToListAsync(cancellationToken);
+        result.Matches = page.Select(m => new ResolveItem
+        {
+            Id = m.MapId,
+            Name = McpLookups.Pick(dutch, m.Name, m.NameNL),
+            Note = m.Default ? "default map" : null,
+            Routes = m.Routes,
+            Link = lookups.MapLink(m.MapGuid)
+        }).ToList();
+    }
+
+    private async Task PropertiesAsync(ResolveResult result, int userId, string? text, int max, CancellationToken cancellationToken)
+    {
+        var properties = dbContext.RouteInstanceProperties.AsNoTracking()
+            .Where(p => p.RouteInstance.Route.RouteMaps.Any(rm => rm.Map.UserId == userId));
+        if (text != null)
+        {
+            properties = properties.Where(NameMatch.Contains<RouteInstanceProperty>(p => p.Key, text));
+        }
+        var keys = await properties
+            .GroupBy(p => p.Key)
+            .Select(g => new { Key = g.Key, Trips = g.Count(), YesNo = g.Count(p => p.Bool != null) })
+            .OrderByDescending(g => g.Trips)
+            .ToListAsync(cancellationToken);
+        result.Total = keys.Count;
+
+        var page = keys.Take(max).ToList();
+        var pageKeys = page.Select(k => k.Key).ToList();
+        var values = await dbContext.RouteInstanceProperties.AsNoTracking()
+            .Where(p => p.RouteInstance.Route.RouteMaps.Any(rm => rm.Map.UserId == userId))
+            .Where(p => pageKeys.Contains(p.Key) && p.Value != null && p.Value != "")
+            .GroupBy(p => new { p.Key, p.Value })
+            .Select(g => new { g.Key.Key, g.Key.Value, Trips = g.Count() })
+            .ToListAsync(cancellationToken);
+        var commonValues = values.ToLookup(v => v.Key);
+
+        result.Matches = page.Select(k => new ResolveItem
+        {
+            Name = k.Key,
+            Type = k.YesNo == k.Trips ? "yes/no" : k.YesNo == 0 ? "text" : "mixed",
+            Trips = k.Trips,
+            CommonValues = commonValues[k.Key].OrderByDescending(v => v.Trips).Take(5).Select(v => $"{v.Value} ({v.Trips})").ToList() is { Count: > 0 } list ? list : null,
+            DistinctValues = commonValues[k.Key].Count() is > 0 and var distinct ? distinct : null
+        }).ToList();
+    }
+
+    private static string? Utc(DateTime? value) =>
+        value?.ToString("yyyy-MM-dd'T'HH:mm'Z'", System.Globalization.CultureInfo.InvariantCulture);
+
+    private static double Haversine(double lat1, double lng1, double lat2, double lng2)
+    {
+        const double earthKm = 6371.0;
+        double Radians(double degrees) => degrees * Math.PI / 180.0;
+        var a = Math.Pow(Math.Sin(Radians(lat2 - lat1) / 2), 2)
+            + Math.Cos(Radians(lat1)) * Math.Cos(Radians(lat2)) * Math.Pow(Math.Sin(Radians(lng2 - lng1) / 2), 2);
+        return 2 * earthKm * Math.Asin(Math.Sqrt(a));
+    }
+}
+
+public sealed class ProfileResult
+{
+    /// <summary>The language names are given in (the user's preference).</summary>
+    public string Language { get; set; } = "en";
+    public List<ProfileMap> Maps { get; set; } = [];
+    public List<ProfileRouteType> RouteTypes { get; set; } = [];
+    public ProfileTrips Trips { get; set; } = new();
+    /// <summary>The trip properties (tags) in use, most used first.</summary>
+    public List<ProfilePropertyKey>? PropertyKeys { get; set; }
+    public ProfileStations Stations { get; set; } = new();
+    public ProfileTraewelling Traewelling { get; set; } = new();
+    public string Counted { get; set; } = "";
+}
+
+public sealed class ProfileMap
+{
+    public int Id { get; set; }
+    public string Name { get; set; } = "";
+    public bool? Default { get; set; }
+    public bool? Completed { get; set; }
+    public string? Link { get; set; }
+}
+
+public sealed class ProfileRouteType
+{
+    public int Id { get; set; }
+    public string Name { get; set; } = "";
+    public string? Colour { get; set; }
+    public bool IsTrain { get; set; }
+}
+
+public sealed class ProfileTrips
+{
+    public int Count { get; set; }
+    public double Km { get; set; }
+    public int Routes { get; set; }
+    public string? First { get; set; }
+    public string? Last { get; set; }
+}
+
+public sealed class ProfilePropertyKey
+{
+    public string Key { get; set; } = "";
+    public int Trips { get; set; }
+    public string Kind { get; set; } = "";
+}
+
+public sealed class ProfileStations
+{
+    public int Visited { get; set; }
+    public int GotOnOff { get; set; }
+    public int StoppedOnly { get; set; }
+    public int Undated { get; set; }
+}
+
+public sealed class ProfileTraewelling
+{
+    public bool Connected { get; set; }
+    public string? Username { get; set; }
+    public string? LastSyncUtc { get; set; }
+    public string? LastReceivedUtc { get; set; }
+}
+
+public sealed class ResolveResult
+{
+    public string Kind { get; set; } = "";
+    public string? Query { get; set; }
+    public int Total { get; set; }
+    public int Returned { get; set; }
+    public List<ResolveItem> Matches { get; set; } = [];
+    public string? Hint { get; set; }
+}
+
+/// <summary>One candidate. Which fields are set depends on the kind; empty ones are left out.</summary>
+public sealed class ResolveItem
+{
+    public int? Id { get; set; }
+    public string Name { get; set; } = "";
+    /// <summary>What tells it apart: a region path, or a route's ends.</summary>
+    public string? Detail { get; set; }
+    public string? Flag { get; set; }
+    public string? Type { get; set; }
+    public string? LineNumber { get; set; }
+    public List<string>? OtherNames { get; set; }
+    public double? Lat { get; set; }
+    public double? Lng { get; set; }
+    public double? DistanceKm { get; set; }
+    /// <summary>Stations: "no", or the level of the user's visit.</summary>
+    public string? Visited { get; set; }
+    public double? Km { get; set; }
+    public int? Trips { get; set; }
+    public string? LastTrip { get; set; }
+    public int? Routes { get; set; }
+    public List<string>? CommonValues { get; set; }
+    public int? DistinctValues { get; set; }
+    public string? Note { get; set; }
+    public string? Link { get; set; }
+}

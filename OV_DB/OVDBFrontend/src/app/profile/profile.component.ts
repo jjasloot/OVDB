@@ -23,6 +23,7 @@ import { AuthenticationService } from '../services/authentication.service';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { TagMappingComponent } from './components/tag-mapping/tag-mapping.component';
 import { OperatorMappingComponent } from './components/operator-mapping/operator-mapping.component';
+import { McpTokensComponent } from './components/mcp-tokens/mcp-tokens.component';
 import { TrawellingService } from '../traewelling/services/traewelling.service';
 
 @Component({
@@ -53,7 +54,8 @@ import { TrawellingService } from '../traewelling/services/traewelling.service';
     MatDivider,
     TranslateModule,
     TagMappingComponent,
-    OperatorMappingComponent
+    OperatorMappingComponent,
+    McpTokensComponent
   ]
 })
 export class ProfileComponent implements OnInit, OnDestroy {

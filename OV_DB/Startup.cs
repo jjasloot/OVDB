@@ -20,6 +20,7 @@ using System.Text;
 using System.Threading.Tasks;
 using OV_DB.Services;
 using OV_DB.Hubs;
+using OV_DB.Mcp;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.AspNetCore.RateLimiting;
@@ -258,6 +259,8 @@ namespace OV_DB
             services.Configure<ForwardedHeadersOptions>(options => ConfigureForwardedHeaders(
                 options, Configuration.GetSection("ForwardedHeaders:KnownProxies").Get<string[]>()));
 
+            services.AddOvdbMcp(Configuration);
+
             services.AddHostedService<UpdateRegionService>();
             services.AddHostedService<RefreshRoutesService>();
 
@@ -306,6 +309,7 @@ namespace OV_DB
                 r.MapHub<TraewellingHub>("/traewellingHub");
                 r.MapHub<StationsHub>("/stationsHub");
                 r.MapControllers();
+                r.MapOvdbMcp(Configuration);
                 if (env.IsDevelopment())
                 {
                     r.MapSwagger();
