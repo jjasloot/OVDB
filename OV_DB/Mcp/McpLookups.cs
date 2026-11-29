@@ -76,6 +76,7 @@ public class McpLookups(OVDBDatabaseContext dbContext, IOptions<McpOptions> opti
     public string RouteLink(int routeId) => $"{BaseUrl}/admin/routes/{routeId.ToString(CultureInfo.InvariantCulture)}";
     public string RouteTripsLink(int routeId) => $"{BaseUrl}/admin/routes/instances/{routeId.ToString(CultureInfo.InvariantCulture)}";
     public string MapLink(Guid mapGuid) => $"{BaseUrl}/map/{mapGuid}";
+    public string TraewellingLink() => $"{BaseUrl}/admin/traewelling";
 
     public static string Day(DateTime date) => date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
     public static string? Day(DateTime? date) => date is { } value ? Day(value) : null;

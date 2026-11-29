@@ -1,3 +1,4 @@
+#nullable disable
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
@@ -24,6 +25,10 @@ namespace OV_DB.Tests;
 /// </summary>
 public class McpEndToEndTests
 {
+    /// <summary>Every tool the server offers. A new one is added here on purpose, not by accident.</summary>
+    private static readonly string[] ExpectedTools =
+        ["get_profile", "resolve", "query_trips", "get_journey", "station_history", "get_achievements", "traewelling_inbox", "render_map"];
+
     private static async Task<IHost> StartAsync(bool enabled = true)
     {
         var database = Guid.NewGuid().ToString();
@@ -115,7 +120,7 @@ public class McpEndToEndTests
         var tools = await client.ListToolsAsync();
         var profile = await client.CallToolAsync("get_profile", new Dictionary<string, object>());
 
-        Assert.Equal(["get_profile", "query_trips", "resolve", "station_history"], tools.Select(t => t.Name).Order());
+        Assert.Equal(ExpectedTools.Order(), tools.Select(t => t.Name).Order());
         // Step one is read-only, and says so to the client.
         Assert.All(tools, tool => Assert.True(tool.ProtocolTool.Annotations?.ReadOnlyHint));
         Assert.NotEqual(true, profile.IsError);

@@ -1,3 +1,4 @@
+#nullable disable
 using ModelContextProtocol;
 using OV_DB.Mcp;
 using OV_DB.Mcp.Tools;

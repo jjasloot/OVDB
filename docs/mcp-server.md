@@ -1,7 +1,7 @@
 # OVDB MCP server — design
 
-Status: **step 1 of the rollout (§12) is built** on branch `mcp-server` (2026-11-29): tokens,
-`/mcp`, and the four read-only tools. The rest is design. Reviewed against the code and the C#
+Status: **steps 1 and 2 of the rollout (§12) are built** on branch `mcp-server` (2026-11-29):
+tokens, `/mcp`, and the eight read-only tools, `render_map` included. The rest is design. Reviewed against the code and the C#
 SDK (2.4.0); where building step 1 changed a detail, the text below says what was built.
 
 An [MCP](https://modelcontextprotocol.io) server inside `OV_DB` so an AI assistant (Claude Code,
@@ -256,7 +256,9 @@ both.
 
 **`get_journey(date? | trip_ids?)`** — the trips of one day (or the given ones) in time order,
 with transfer times between them and the stations where they connect. A journey is how people
-remember travel ("my trip to Berlin last May").
+remember travel ("my trip to Berlin last May"). OVDB does not store which way a route was
+ridden, so a leg carries its route's two ends and `connects_at` names the end it shares with
+the leg before it. Trips without times are listed last: their place in the day is not known.
 
 **`station_history(station_ids? | region_id?, limit?)`** — `station_ids` is a list (at most 50):
 the usual question is a handful of stations ("these five I'm considering"), and one call
@@ -268,6 +270,11 @@ level; unvisited stations reuse the query behind `StatsController.GetMissingStat
 **`get_achievements(map?)`** — the user's achievements and progress towards the next ones, from
 the existing `AchievementService`. (Year-in-review is not a tool in v1: its logic sits inside
 `StatsController`, and `query_trips` answers the same questions; see §10.)
+- Names and descriptions exist only in the frontend's translations, so `en.json` and `nl.json`
+  are embedded in the backend and read from there — not copied.
+- `Features:Achievements` is honoured from the **account** (`User.IsAdmin`), not from the token:
+  the token's principal never says "admin" (§3), and with the feature on "Admin" that would
+  hide an administrator's own achievements from their own assistant. It opens nothing else.
 
 ### Planning
 
@@ -292,9 +299,13 @@ matched OVDB station id and whether the user has visited it. Input for `prepare_
 
 ### Träwelling
 
-**`traewelling_inbox(kind, limit?)`** — `kind` is `unimported`, `conflicts` or `alerts`; the
-results of the existing `TrawellingService` methods, with the suggested route where the inbox
-already has one.
+**`traewelling_inbox(kind, limit?)`** — `kind` is `unimported` or `conflicts`, from
+`TrawellingService`. It reads what OVDB has **stored** and never contacts Träwelling: the app's
+own list sweeps the API when stale and refetches rows it cannot parse, and a tool must not act
+on the user's Träwelling account as a side effect of a question. So the result carries
+`last_sync_utc`, and a stored check-in that cannot be read is counted, not repaired. (`alerts`
+was dropped: Träwelling's platform notices are a live call with the user's token and say
+nothing about the user's travel. The inbox has no route suggestions to pass on.)
 
 ### Writes
 
@@ -335,14 +346,17 @@ branch line, the wrong direction's stops — before anything is saved, and so ca
 
 ### Images
 
-**`render_map(subject, size?, theme?)`** — a PNG returned as MCP image content, plus a link to
-the same view in the app. `subject` is one of:
-- `trips`: the same `filter` as `query_trips`, routes coloured by their route type's `Colour`;
-- `journey`: a date or trip ids, legs numbered in order;
-- `line`: an OSM relation (section) from `line_history`, the planned line dashed, its stops
-  coloured by evidence (got on/off, stopped, passed only, never) with a legend;
-- `stations`: station ids, coloured by visit level (unvisited ones drawn too, since that is
-  the question).
+**`render_map(subject, filter?, date?, trip_ids?, station_ids?, size?, theme?)`** — a PNG
+returned as MCP image content, with a short text of what it shows (size, routes, stations
+drawn and labelled, legend, notes). `subject` is one of:
+- `trips`: the same `filter` as `query_trips`, routes coloured by their route type's `Colour`
+  (or the route's own override colour), each route once; at most 2,500 routes;
+- `journey`: a `date` or `trip_ids`, legs numbered in order;
+- `stations`: `station_ids`, coloured by visit level (unvisited ones drawn too, since that is
+  the question), with the user's own lines through them in one muted colour, cut to the area
+  the stations span;
+- `line` (with step 3): an OSM relation (section) from `line_history`, the planned line
+  dashed, its stops coloured by evidence (got on/off, stopped, passed only, never).
 
 **A diagram, not a map.** No background at all: the lines, the user's visited stations, a scale
 bar and a legend on a plain canvas. Orientation comes from station names, and the user's own
@@ -360,6 +374,10 @@ at city scale. The bare diagram read well at country, province, city and journey
   open dot) first, then stations where several drawn routes meet, then the rest. At country
   scale only the first two groups are labelled.
 - **Journey:** stations carry their times ("Arnhem Centraal 09:51 / 10:01"), legs are numbered.
+  The stations are the legs' ends; which end a leg was boarded at follows from the chain (you
+  leave from where you arrived), so a single leg, or one that connects to nothing, gets names
+  but no times. An end with no railway station within a kilometre (a tram terminus) takes the
+  route's own from/to text.
 - **Size follows the subject:** the canvas takes the subject's aspect ratio within the size
   budget (a long east–west journey gets 900×450, not a mostly empty 800×600).
 
@@ -368,10 +386,16 @@ for the map badge (fonts via `FontLoader`): Web Mercator projection fitted to th
 NetTopologySuite to simplify geometry to the pixel size, label collision boxes as in the
 prototype.
 
-Sizes: about 480,000 pixels by default (800×600 or the subject's aspect ratio), at most four
-times that. An image costs the model tokens in proportion to its area (800×600 ≈ 650), which is
-why the default is modest. Images are cached briefly by (user, subject, size, data version), so
-asking again is free.
+Sizes: `medium` is about 480,000 pixels (800×600 or the subject's aspect ratio), `small` half
+and `large` four times that. An image costs the model tokens in proportion to its area
+(800×600 ≈ 650), which is why the default is modest. The last sixteen images are kept for five
+minutes, keyed by user, request and a data version (trip and station-visit counts and newest
+ids), so asking again is free and a new trip shows up at once.
+
+The code is split in three (`OV_DB/Mcp/Rendering/`): `DiagramDataService` decides what a subject
+consists of and is the only MCP code that reads route geometry (streamed, simplified to about
+50 m as it arrives, 60 s timeout); `DiagramRenderer` only draws what it is handed; `MapTools`
+is the tool.
 
 ### MCP prompts
 
@@ -388,7 +412,8 @@ they are needed only when their tools are built (§12) — the read-only slice n
 New code, touching nothing that exists:
 - **`TripQueryService`**: the filter and aggregation behind `query_trips`. The stats endpoints
   can move onto it later; v1 does not touch them.
-- **`MapRenderService`**: projection, simplification and drawing, built from what
+- **`DiagramDataService` and `DiagramRenderer`** (`OV_DB/Mcp/Rendering/`): what a subject
+  consists of, and projection, simplification and drawing — the latter built from what
   `ImagesController` does for the badge.
 
 Needed for the OSM tools:
@@ -467,7 +492,8 @@ Usable early, risky last: nothing existing is touched until step 4.
    dataset. Not done yet: the evaluation questions below against a real travel history. Creating
    a token with write access is refused until step 4.
 2. **The rest of the reads:** `get_journey`, `get_achievements`, `traewelling_inbox`,
-   `render_map`.
+   `render_map`. **Built**, with tests, and exercised over HTTP against the seeded MariaDB.
+   The only change to existing code: `TrawellingService` gained `GetStoredInboxAsync`.
 3. **OSM:** `OsmLineService` (controller switched over, behaviour unchanged), the Overpass
    concurrency cap, `osm_find_lines`, `osm_line_stops`, `line_history`.
 4. **Writes:** `RouteInstanceService` and the last-map guard, `McpChanges`, the three change

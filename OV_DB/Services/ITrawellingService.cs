@@ -48,6 +48,14 @@ namespace OV_DB.Services
         Task<TrawellingTripsResponse> GetOptimizedTripsAsync(User user, int page = 1, bool refresh = false, System.Threading.CancellationToken cancellationToken = default);
 
         /// <summary>
+        /// The unimported list exactly as it is stored: no sweep, no call to Träwelling, nothing
+        /// written. For readers that must not act on the user's Träwelling account (the MCP
+        /// server) — so a status whose stored payload cannot be mapped is counted, not repaired.
+        /// </summary>
+        /// <returns>The newest <paramref name="limit"/> trips, how many are pending in all, and how many of the rows read could not be shown.</returns>
+        Task<(List<TrawellingTripDto> Trips, int Total, int Unreadable)> GetStoredInboxAsync(int userId, int limit, System.Threading.CancellationToken cancellationToken = default);
+
+        /// <summary>
         /// Reconcile the local inbox with the Träwelling statuses API: adds unknown statuses
         /// as pending, removes pending rows that were deleted upstream.
         /// </summary>

@@ -249,11 +249,7 @@ namespace OV_DB.Services
                 await SweepInboxAsync(user, refresh ? TrawellingSweepMode.Force : TrawellingSweepMode.WhenStale, cancellationToken: cancellationToken);
 
                 const int pageSize = 15;
-                var query = _dbContext.TrawellingInboxStatuses
-                    .Where(s => s.UserId == user.Id && s.State == TrawellingInboxState.Pending)
-                    .OrderByDescending(s => s.DepartureAt)
-                    .ThenByDescending(s => s.TrawellingStatusId)
-                    .ThenByDescending(s => s.Id); // UUID-only rows have no number to order by
+                var query = PendingInbox(user.Id);
 
                 var totalCount = await query.CountAsync();
                 var rows = await query
@@ -333,6 +329,48 @@ namespace OV_DB.Services
                 _logger.LogError(ex, "Error getting optimized trips for user {UserId}", user.Id);
                 return null;
             }
+        }
+
+        /// <summary>The unimported list's rows, newest departure first — the one definition of that order.</summary>
+        private IOrderedQueryable<TrawellingInboxStatus> PendingInbox(int userId) =>
+            _dbContext.TrawellingInboxStatuses
+                .Where(s => s.UserId == userId && s.State == TrawellingInboxState.Pending)
+                .OrderByDescending(s => s.DepartureAt)
+                .ThenByDescending(s => s.TrawellingStatusId)
+                .ThenByDescending(s => s.Id); // UUID-only rows have no number to order by
+
+        public async Task<(List<TrawellingTripDto> Trips, int Total, int Unreadable)> GetStoredInboxAsync(int userId, int limit, CancellationToken cancellationToken = default)
+        {
+            var query = PendingInbox(userId).AsNoTracking();
+            var total = await query.CountAsync(cancellationToken);
+            var rows = await query.Take(limit).ToListAsync(cancellationToken);
+
+            var trips = new List<TrawellingTripDto>(rows.Count);
+            var unreadable = 0;
+            foreach (var row in rows)
+            {
+                TrawellingTripDto trip = null;
+                try
+                {
+                    var status = JsonConvert.DeserializeObject<TrawellingStatus>(row.PayloadJson);
+                    trip = status == null ? null : await _mapper.MapStatusToTripDtoAsync(status);
+                }
+                catch (JsonException)
+                {
+                    // Counted below. The app's own list refetches such a row from Träwelling;
+                    // this reader deliberately does not.
+                }
+
+                if (trip == null)
+                {
+                    unreadable++;
+                    continue;
+                }
+                // The row's key, not the payload's: payloads from before UUIDs carry only the number.
+                trip.Id = TraewellingStatusKey.Of(row).ToString();
+                trips.Add(trip);
+            }
+            return (trips, total, unreadable);
         }
 
         /// <summary>

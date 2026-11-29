@@ -1,3 +1,4 @@
+#nullable disable
 using System.Security.Claims;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;

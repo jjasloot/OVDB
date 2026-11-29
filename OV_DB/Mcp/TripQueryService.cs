@@ -114,13 +114,18 @@ public class TripQueryService(OVDBDatabaseContext dbContext, IStationTripMatcher
         "Each trip once, also when it is on several maps. km per route (its override distance, else its calculated length). " +
         "Times are local clock times at the station.";
 
-    public async Task<TripSet> LoadAsync(int userId, TripFilter? filter, CancellationToken cancellationToken)
+    /// <param name="onlyTripIds">Restrict to these trips (still only the user's own). Not part of the filter a model sends.</param>
+    public async Task<TripSet> LoadAsync(int userId, TripFilter? filter, CancellationToken cancellationToken, IReadOnlyCollection<int>? onlyTripIds = null)
     {
         filter ??= new TripFilter();
         var applied = new Dictionary<string, object>();
 
         var query = dbContext.RouteInstances.AsNoTracking()
             .Where(ri => ri.Route.RouteMaps.Any(rm => rm.Map.UserId == userId));
+        if (onlyTripIds != null)
+        {
+            query = query.Where(ri => onlyTripIds.Contains(ri.RouteInstanceId));
+        }
 
         if (ParseDay(filter.From, "from") is { } from)
         {
@@ -454,7 +459,7 @@ public class TripQueryService(OVDBDatabaseContext dbContext, IStationTripMatcher
         return rows.ToDictionary(o => o.Id, o => o.Names.FirstOrDefault() ?? $"operator {o.Id}");
     }
 
-    private static DateTime? ParseDay(string? value, string field)
+    public static DateTime? ParseDay(string? value, string field)
     {
         if (string.IsNullOrWhiteSpace(value))
         {

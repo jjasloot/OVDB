@@ -65,6 +65,137 @@ public class TripTools(TripQueryService trips, McpLookups lookups)
         return result;
     }
 
+    public const int MaxJourneyTrips = 50;
+
+    [McpServerTool(Name = "get_journey", Title = "One day's journey", ReadOnly = true, Idempotent = true, OpenWorld = false)]
+    [Description(
+        "The trips of one day (or the given trips) in the order they were ridden, with the time between them and where they " +
+        "connect — how people remember travel (\"my trip to Berlin last May\"). Give a date (YYYY-MM-DD) or trip_ids from " +
+        "query_trips. Times are local clock times at the station. A leg's 'from' and 'to' are the ends of its route: OVDB does " +
+        "not record which way a route was ridden, so 'connects_at' names the end two consecutive legs share. " +
+        "Trips without times are listed last, since their place in the day is not known.")]
+    public async Task<JourneyResult> GetJourney(
+        ClaimsPrincipal? user,
+        [Description("The day, YYYY-MM-DD. To find the day first, use query_trips with a date range (group_by 'month', or a list).")] string? date = null,
+        [Description("Instead of a date: specific trip ids (at most 50), e.g. a journey that runs past midnight.")] int[]? trip_ids = null,
+        CancellationToken cancellationToken = default)
+    {
+        var userId = lookups.Begin(user);
+        var hasIds = trip_ids is { Length: > 0 };
+        if (hasIds == !string.IsNullOrWhiteSpace(date))
+        {
+            throw new McpException("Give either a date (YYYY-MM-DD) or trip_ids (one of them).");
+        }
+        if (hasIds && trip_ids!.Length > MaxJourneyTrips)
+        {
+            throw new McpException($"At most {MaxJourneyTrips} trips in one journey; got {trip_ids.Length}.");
+        }
+
+        var dutch = await lookups.PrefersDutchAsync(userId, cancellationToken);
+        var set = hasIds
+            ? await trips.LoadAsync(userId, null, cancellationToken, trip_ids!.Distinct().ToList())
+            : await trips.LoadAsync(userId, new TripFilter { From = date, To = date }, cancellationToken);
+
+        var result = new JourneyResult
+        {
+            Date = hasIds ? null : McpLookups.Day(TripQueryService.ParseDay(date, "date")),
+            UnknownTripIds = hasIds && trip_ids!.Distinct().Except(set.Trips.Select(t => t.TripId)).ToList() is { Count: > 0 } missing ? missing : null
+        };
+        if (set.Trips.Count == 0)
+        {
+            result.Note = hasIds
+                ? "None of these trips belong to this user."
+                : "No trips on this day. query_trips with a date range around it shows which days have trips.";
+            return result;
+        }
+        if (set.Trips.Count > MaxJourneyTrips)
+        {
+            throw new McpException($"{set.Trips.Count} trips on this day — more than a journey lists ({MaxJourneyTrips}). Use query_trips for this day instead.");
+        }
+
+        // In the order ridden. A trip without a start time has no known place in the day, so those
+        // go last rather than being slotted in somewhere that looks deliberate.
+        var ordered = set.Trips
+            .OrderBy(t => t.Start == null)
+            .ThenBy(t => t.Start ?? t.Date)
+            .ThenBy(t => t.TripId)
+            .ToList();
+        var operators = await trips.RouteOperatorsAsync(userId, cancellationToken);
+        var operatorNames = await trips.OperatorNamesAsync(cancellationToken);
+
+        TripRow? previous = null;
+        var number = 0;
+        foreach (var trip in ordered)
+        {
+            var leg = new JourneyLeg
+            {
+                Leg = ++number,
+                TripId = trip.TripId,
+                Date = result.Date == null ? McpLookups.Day(trip.Date) : null,
+                Start = McpLookups.LocalTime(trip.Start),
+                End = McpLookups.LocalTime(trip.End),
+                Route = new RouteRef
+                {
+                    Id = trip.RouteId,
+                    Name = McpLookups.Pick(dutch, trip.RouteName, trip.RouteNameNL),
+                    From = NullIfEmpty(trip.From),
+                    To = NullIfEmpty(trip.To),
+                    LineNumber = NullIfEmpty(trip.LineNumber),
+                    Link = lookups.RouteTripsLink(trip.RouteId)
+                },
+                Type = trip.RouteTypeId == null ? null : McpLookups.Pick(dutch, trip.RouteTypeName, trip.RouteTypeNameNL),
+                Operators = OperatorsOf(trip, operators, operatorNames),
+                Km = McpLookups.Km(trip.DistanceKm),
+                Hours = trip.DurationHours is { } hours ? Math.Round(hours, 2) : null,
+                DepartureDelayMin = Round(trip.DepartureDelayMinutes),
+                ArrivalDelayMin = Round(trip.ArrivalDelayMinutes)
+            };
+
+            if (previous != null)
+            {
+                leg.ConnectsAt = SharedEnd(previous, trip);
+                // Only between two timed legs, and only when the gap is one a traveller could have
+                // waited out: a negative or day-long one says the order is not really known.
+                if (previous.End is { } arrived && trip.Start is { } departs
+                    && departs >= arrived && departs - arrived < TimeSpan.FromHours(24))
+                {
+                    leg.TransferMin = (int)Math.Round((departs - arrived).TotalMinutes);
+                }
+            }
+            result.Legs.Add(leg);
+            previous = trip;
+        }
+
+        var timed = ordered.Where(t => t.Start != null && t.End != null).ToList();
+        result.Summary = new JourneySummary
+        {
+            Legs = ordered.Count,
+            Km = McpLookups.Km(ordered.Sum(t => t.DistanceKm)),
+            HoursTravelling = Math.Round(ordered.Sum(t => t.DurationHours ?? 0), 2),
+            FirstDeparture = McpLookups.LocalTime(timed.Count > 0 ? timed.Min(t => t.Start) : null),
+            LastArrival = McpLookups.LocalTime(timed.Count > 0 ? timed.Max(t => t.End) : null),
+            TransferMin = result.Legs.Any(l => l.TransferMin != null) ? result.Legs.Sum(l => l.TransferMin ?? 0) : null,
+            LegsWithoutTimes = ordered.Count(t => t.Start == null) is > 0 and var untimed ? untimed : null
+        };
+        return result;
+    }
+
+    /// <summary>The route end two consecutive legs have in common, by name; null when they share none.</summary>
+    private static string? SharedEnd(TripRow first, TripRow second)
+    {
+        foreach (var end in new[] { first.To, first.From })
+        {
+            foreach (var other in new[] { second.From, second.To })
+            {
+                if (!string.IsNullOrWhiteSpace(end) && string.Equals(end.Trim(), other?.Trim(), StringComparison.OrdinalIgnoreCase))
+                {
+                    return end.Trim();
+                }
+            }
+        }
+        return null;
+    }
+
     private async Task ListAsync(TripQueryResult result, TripSet set, string? sort, int max, int userId, bool dutch, CancellationToken cancellationToken)
     {
         IEnumerable<TripRow> ordered = (sort?.Trim().ToLowerInvariant()) switch
@@ -295,6 +426,48 @@ public sealed class TripItem
     public string Source { get; set; } = "";
     /// <summary>When stations were filtered on: which of them this trip reaches, and how that is known.</summary>
     public List<TripStationItem>? Stations { get; set; }
+}
+
+public sealed class JourneyResult
+{
+    /// <summary>The day asked for; absent when trips were given by id (each leg then carries its date).</summary>
+    public string? Date { get; set; }
+    public JourneySummary? Summary { get; set; }
+    public List<JourneyLeg> Legs { get; set; } = [];
+    public List<int>? UnknownTripIds { get; set; }
+    public string? Note { get; set; }
+}
+
+public sealed class JourneySummary
+{
+    public int Legs { get; set; }
+    public double Km { get; set; }
+    public double HoursTravelling { get; set; }
+    public string? FirstDeparture { get; set; }
+    public string? LastArrival { get; set; }
+    /// <summary>Total time between legs, where both times are known.</summary>
+    public int? TransferMin { get; set; }
+    public int? LegsWithoutTimes { get; set; }
+}
+
+public sealed class JourneyLeg
+{
+    public int Leg { get; set; }
+    public int TripId { get; set; }
+    public string? Date { get; set; }
+    /// <summary>The end this leg's route shares with the previous leg's, when they share one.</summary>
+    public string? ConnectsAt { get; set; }
+    /// <summary>Minutes between the previous leg's arrival and this leg's departure.</summary>
+    public int? TransferMin { get; set; }
+    public string? Start { get; set; }
+    public string? End { get; set; }
+    public RouteRef Route { get; set; } = new();
+    public string? Type { get; set; }
+    public List<string>? Operators { get; set; }
+    public double Km { get; set; }
+    public double? Hours { get; set; }
+    public double? DepartureDelayMin { get; set; }
+    public double? ArrivalDelayMin { get; set; }
 }
 
 public sealed class TripStationItem

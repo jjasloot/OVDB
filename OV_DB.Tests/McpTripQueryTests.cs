@@ -1,3 +1,4 @@
+#nullable disable
 using System.Text.Json;
 using ModelContextProtocol;
 using OV_DB.Mcp;
@@ -283,6 +284,8 @@ public class McpTripQueryTests
         Assert.NotNull(root);
 
         var offenders = Directory.GetFiles(Path.Combine(root.FullName, "OV_DB", "Mcp"), "*.cs", SearchOption.AllDirectories)
+            // The diagram code is the one place that may: it draws the lines.
+            .Where(path => !path.Contains($"{Path.DirectorySeparatorChar}Rendering{Path.DirectorySeparatorChar}"))
             .Where(path => System.Text.RegularExpressions.Regex.IsMatch(File.ReadAllText(path), @"\.LineString\b|\.Geometry\b"))
             .Select(Path.GetFileName)
             .ToList();

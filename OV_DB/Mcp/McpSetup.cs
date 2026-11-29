@@ -10,6 +10,7 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 using ModelContextProtocol;
 using ModelContextProtocol.AspNetCore;
 using ModelContextProtocol.Protocol;
+using OV_DB.Mcp.Rendering;
 using OV_DB.Mcp.Tools;
 using System;
 using System.Text.Json;
@@ -38,7 +39,8 @@ public static class McpSetup
         "Count trips once: a trip can appear on several maps. Distances are km, per route. Times are " +
         "local clock times at the station, without an offset. Resolve names to ids with `resolve` before " +
         "using them in filters. \"Visited\" has levels: got on/off, stopped, or only passed nearby — " +
-        "report which, and never turn \"passed nearby\" into \"stopped\". This server is read-only.";
+        "report which, and never turn \"passed nearby\" into \"stopped\". For a picture use `render_map`: it draws a " +
+        "diagram of lines and station names, not a map. This server is read-only.";
 
     /// <summary>
     /// How tool results are written: snake_case, and empty fields dropped so a result costs the
@@ -61,6 +63,9 @@ public static class McpSetup
         services.AddScoped<IMcpTokenService, McpTokenService>();
         services.AddScoped<TripQueryService>();
         services.AddScoped<McpLookups>();
+        services.AddScoped<DiagramDataService>();
+        services.AddSingleton<IDiagramRenderer, DiagramRenderer>();
+        services.AddSingleton<DiagramCache>();
         services.Configure<McpOptions>(configuration.GetSection("Mcp"));
 
         // A scheme of its own, used only by the /mcp endpoint's policy: the app's default scheme
@@ -105,9 +110,26 @@ public static class McpSetup
             // change it underneath us.
             .WithHttpTransport(options => options.SessionMode = HttpServerSessionMode.Stateless)
             .AddAuthorizationFilters()
+            // A tool that says "that is not a date" or "nothing matches" is answering, not failing:
+            // hand the message to the model as an error result. Left to the SDK it is logged as an
+            // unhandled exception with a stack trace, which buries the real ones.
+            .WithRequestFilters(filters => filters.AddCallToolFilter(next => async (context, cancellationToken) =>
+            {
+                try
+                {
+                    return await next(context, cancellationToken);
+                }
+                catch (McpException exception) when (exception is not McpProtocolException)
+                {
+                    return new CallToolResult { IsError = true, Content = [new TextContentBlock { Text = exception.Message }] };
+                }
+            }))
             .WithTools<OverviewTools>(JsonOptions)
             .WithTools<TripTools>(JsonOptions)
-            .WithTools<StationTools>(JsonOptions);
+            .WithTools<StationTools>(JsonOptions)
+            .WithTools<AchievementTools>(JsonOptions)
+            .WithTools<TraewellingTools>(JsonOptions)
+            .WithTools<MapTools>(JsonOptions);
 
         return services;
     }
