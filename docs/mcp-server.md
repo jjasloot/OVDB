@@ -1,6 +1,7 @@
 # OVDB MCP server — design
 
-Status: design, nothing built yet (2026-11-29).
+Status: design, nothing built yet (2026-11-29). Reviewed against the code and the C# SDK
+(2.4.0) the same day; the review's changes are folded in.
 
 An [MCP](https://modelcontextprotocol.io) server inside `OV_DB` so an AI assistant (Claude Code,
 Claude Desktop, claude.ai) can answer questions about a user's travel, help plan trips against
@@ -10,7 +11,7 @@ services and the user's own data; it adds no new data source.
 ## 1. Principles
 
 1. **Few, broad tools.** Every tool description sits in the model's context on every turn, and
-   with dozens of narrow tools it picks the wrong one more often. v1 has about fifteen.
+   with dozens of narrow tools it picks the wrong one more often. v1 has seventeen.
 2. **Aggregate on the server.** A model summing thousands of rows wastes tokens and makes
    mistakes. `query_trips` takes a `group_by` and returns the totals.
 3. **Facts with their evidence, never inferred claims.** OVDB does not model "a ride from A to
@@ -27,13 +28,25 @@ services and the user's own data; it adds no new data source.
 
 ## 2. Transport and hosting
 
-- The official C# SDK: `ModelContextProtocol.AspNetCore`, mapped in `Startup.Configure` with
-  `MapMcp("/mcp")`. Streamable HTTP, **stateless** (no server-held session), so it survives a
-  container restart and needs nothing sticky behind the reverse proxy.
+- The official C# SDK: `ModelContextProtocol.AspNetCore` (2.4.0 at the time of writing), mapped
+  in `Startup.Configure` with `MapMcp("/mcp")` inside `UseEndpoints`, ahead of the SPA fallback.
+  Streamable HTTP with `SessionMode = HttpServerSessionMode.Stateless`, set explicitly (it is
+  the SDK's default, and the forward-compatible mode for protocol revision `2026-07-28`): no
+  server-held session, so it survives a container restart and needs nothing sticky behind the
+  reverse proxy.
 - Tools are classes in `OV_DB/Mcp/` with `[McpServerToolType]`/`[McpServerTool]`, resolved per
-  request from DI, so they get a scoped `OVDBDatabaseContext` and the existing services.
-- Server instructions are sent at `initialize` (§7).
-- Everything under `/mcp` is excluded from the SPA fallback and from Swagger.
+  request from DI, so they get a scoped `OVDBDatabaseContext` and the existing services. The
+  user arrives as an injected `ClaimsPrincipal`.
+- **Results are DTOs, never entities.** The SDK serialises with System.Text.Json while the app's
+  controllers use Newtonsoft with loop handling; an entity or an NTS geometry in a tool result
+  would cycle or run to megabytes.
+- Server instructions (§7) are sent by the server, but revision `2026-07-28` drops the
+  `initialize` handshake and clients differ in whether they show instructions to the model. So
+  the rules that matter are **also** in the tool descriptions and, where it applies, in results.
+- A switch, `Mcp:Enabled` (off by default), next to the existing `Features:` settings. Off means
+  `/mcp` is not mapped and the profile page hides tokens.
+- To check on first deploy: the Synology reverse proxy and `UseResponseCompression` must not
+  buffer or compress streamed (`text/event-stream`) responses from `/mcp`.
 
 ## 3. Authentication and rate limits
 
@@ -41,11 +54,16 @@ services and the user's own data; it adds no new data source.
 
 - New table `McpTokens`: `Id`, `UserId`, `Name` (e.g. "Claude Code laptop"), `TokenHash`
   (SHA-256; the token is shown once), `Prefix` (first 8 chars, to recognise it in the list),
-  `CanWrite`, `CreatedAt`, `LastUsedAt`, `RevokedAt`.
+  `CanWrite`, `CreatedAt`, `LastUsedAt` (updated at most once every few minutes, not on every
+  call), `RevokedAt`.
 - Sent as `Authorization: Bearer ovdb_pat_…`. A separate authentication scheme (`"mcp"`) applies
   only to `/mcp`; it does not accept the app's JWTs, and the app's endpoints do not accept PATs.
-- The handler resolves the token to a `ClaimsPrincipal` with the same user-id claim the app uses,
-  so `User.GetUserId()` and every ownership filter work unchanged. Write tools check `CanWrite`.
+- The handler resolves the token to a `ClaimsPrincipal` with the same user-id claim the app uses
+  (`ClaimTypes.NameIdentifier`), so `User.GetUserId()` and every ownership filter work
+  unchanged. It **never** carries the `admin` claim, even for an admin's token: nothing reached
+  through MCP can take an admin path.
+- Write scope is a claim plus a policy: write tools carry `[Authorize(Policy = "McpWrite")]`,
+  enforced by the SDK's `AddAuthorizationFilters()`. No hand-written checks per tool.
 - **Not** accepted as a query parameter: tokens in URLs end up in proxy and access logs.
 - **Later (not v1):** OAuth 2.1 with dynamic client registration, which claude.ai custom
   connectors require. PATs cover Claude Code and Desktop, which can send a header.
@@ -53,40 +71,44 @@ services and the user's own data; it adds no new data source.
 ### Rate limits
 
 The worry is not abuse (a token is personal) but a looping agent: the same query fifty times, or
-an Overpass call per stop. Two layers, because stateless MCP is one `POST /mcp` per tool call and
-the app's rate limiter (the `"auth"` policy in `Startup`) only sees HTTP requests, not tools.
+an Overpass call per stop. Three guards, each where the cost is — no per-tool-group machinery:
 
-1. **HTTP, per token** — a new `"mcp"` policy, partitioned by token id: 120 requests/minute,
-   sliding window, no queue. The outer guard.
-2. **Per tool group, per token** — a call filter in the MCP pipeline with a
-   `PartitionedRateLimiter` keyed by (token, group). A refusal is returned as a **tool error**
-   (`isError`, "OSM lookups are limited to 6 per minute; try again in 40 s"), not an HTTP 429:
-   models read and respect the message, while a transport error tends to make them retry blindly.
-
-| Group | Tools | Limit per token |
-| --- | --- | --- |
-| Read | overview, lookup, analysis, `traewelling_inbox` | the HTTP limit only |
-| OSM | `osm_*`, `line_history` and `prepare_import_route` when not cached | 6/minute; cache hits are free |
-| Images | `render_map` and the image in a preview | 20/minute |
-| Writes | `prepare_*`, `apply_change`, `undo_change` | 30/minute |
-
-Plus, shared by everything:
+- **HTTP, per token** — a new `"mcp"` policy next to the existing `"auth"` one, partitioned by
+  token id: 120 requests/minute, sliding window, no queue.
+- **OSM, per user, inside `OsmLineService`** — 6 uncached Overpass-backed lookups a minute; cache
+  hits are free. Because the limit lives in the service, the refusal comes back as a normal
+  **tool error** ("OSM lookups are limited to 6 per minute; try again in 40 s"), which a model
+  reads and respects — a transport-level 429 tends to make it retry blindly.
 - **Overpass concurrency.** `OverpassService` has endpoint fallback and cooldowns but no cap on
   parallel requests; public instances give about two slots per client. A global
   `SemaphoreSlim(2)` in `OverpassService` protects the web importer as much as the MCP server.
-- **Query timeouts.** `query_trips` and `station_history` run with a 15 s command timeout and a
-  500-row cap, so one heavy filter cannot tie up the database.
+
+And **query timeouts**: `query_trips` and `station_history` run with a 15 s command timeout and
+a 500-row cap, so one heavy filter cannot tie up the database.
 
 ## 4. Conventions every tool follows
 
 - **Whose trips.** A user's trips are route instances whose route is on one of the user's maps
-  (`Route.RouteMaps.Any(rm => rm.Map.UserId == userId)`), each counted **once**. A trip can be on
-  several maps — through its route (`RouteMap`) and directly (`RouteInstanceMap`) — so summing
-  per map double-counts. Aggregates are over distinct trips; `maps` is a filter, never a sum.
+  (`Route.RouteMaps.Any(rm => rm.Map.UserId == userId)`), each counted **once**. That is the one
+  rule, used everywhere. A trip can *additionally* be put on other maps of the same user
+  directly (`RouteInstanceMap`), but only when its route is already on one of their maps: the
+  save path enforces both halves (`UpdateInstance` refuses a route that is not on the user's
+  maps, and keeps only the user's own map ids). Because a trip can so be on several maps,
+  summing per map double-counts: aggregates are over distinct trips, and `maps` is a filter,
+  never a sum.
+  - `TrawellingService` also accepts "on my map directly" as ownership on its own; under the
+    rule above that branch is redundant, and `TripQueryService` does not copy it.
+  - One gap to close with the groundwork: `PUT api/routes/{id}` lets a user deselect every map,
+    which takes the route — and its trips — off all their maps. It should refuse to remove the
+    last one.
 - **Distance** is the route's `OverrideDistance` when it is set and positive, otherwise
   `CalculatedDistance`, in km — the rule `StatsController` already uses. Every aggregate says so.
-- **Times** are station-local with their UTC offset (`2025-05-03T14:02+02:00`), via
-  `TimezoneService`. Dates are calendar days.
+- **Times are clock-face times at the location**: what the station clock showed, exactly as
+  stored (`StartTime`/`EndTime` are plain local times), written without an offset
+  (`2025-05-03T14:02`) and labelled local. No conversion on the way out, so no timezone lookup
+  per trip; hour and weekday groupings use the same values. Durations come from the stored
+  `DurationHours`, which already accounts for a trip crossing a timezone. Dates are calendar
+  days.
 - **Every result echoes what it counted**: the filter as applied, the dedup rule, the units.
 - **Ids, names and links.** Every entity carries its id, display name and an app link
   (`https://ovdb.infinityx.nl/...`), so the model can cite and the user can click.
@@ -94,6 +116,8 @@ Plus, shared by everything:
 - **Limits, not paging.** Lists take a `limit` with a clamped maximum and return `total`; when
   truncated, the result says which filter would narrow it.
 - **Errors say what to do next**: "'Hengelo' matches 3 stations: pass station_id", not a code.
+- **No geometry in queries.** Read tools never load a route's `LineString` (megabytes on a long
+  line, per row); only `render_map` and the matcher's index touch geometry.
 - **Annotations**: read tools `readOnlyHint: true`; `prepare_*` are read-only too (they save
   only a pending change); `apply_change`/`undo_change` are `destructiveHint: true`.
 - **Language**: names in the user's `PreferredLanguage` where both exist (`Name`/`NameNL`).
@@ -122,21 +146,39 @@ Tools return these as separate fields (`visit`, `trips[].evidence`), never merge
 ## 6. Writes: prepare, apply, undo
 
 New table `McpChanges`: `Id` (GUID), `UserId`, `TokenId`, `Kind`, `Request` (JSON), `Preview`
-(JSON shown to the user), `Before` (JSON snapshot of every row the change touches), `Status`
-(`Prepared`, `Applied`, `Undone`, `Expired`, `Failed`), `CreatedAt`, `ExpiresAt`, `AppliedAt`,
-`UndoneAt`.
+(JSON shown to the user), `Result` (JSON: the ids the change created and the few prior values
+its undo needs), `Status` (`Prepared`, `Applied`, `Undone`, `Expired`, `Failed`), `CreatedAt`,
+`ExpiresAt`, `AppliedAt`, `UndoneAt`.
 
 - `prepare_*` validates exactly as the save would, builds the preview and the warnings, stores a
   `Prepared` row and returns `{ change_id, summary, diff, warnings, expires_at }`. Nothing else
   is written. A prepared change expires after 15 minutes.
-- `apply_change(change_id)` re-validates (the data may have moved on), snapshots `Before`,
-  commits through the service in one transaction, and returns links to what changed. Applying an
+- `apply_change(change_id)` re-validates (the data may have moved on), commits through the
+  service in one transaction, records `Result`, and returns links to what changed. Applying an
   expired, applied or foreign change fails with a reason.
-- `undo_change(change_id)` restores `Before`, for 7 days, **only if the touched rows still hold
-  the values the change wrote**; if the user has edited them since, it refuses and says which.
-  Changes that cannot be undone say so in their preview, before they are applied.
+- `undo_change(change_id)`, for 7 days. **Undo is written per kind** — there are three kinds in
+  v1, each with an obvious inverse (below) — not a generic snapshot-and-restore engine. Each
+  undo first checks that what it would remove or reset is still as the change left it; if the
+  user has edited it since, it refuses and says what changed. Changes that cannot be undone say
+  so in their preview, before they are applied.
 - The table doubles as an audit log of everything an assistant changed; the profile page lists
   it next to the tokens.
+
+| Kind | Apply | Undo | Refuses when |
+| --- | --- | --- | --- |
+| Add trip | creates a trip; optionally marks station visits | deletes the trip; puts each visit it touched back (removed if it was new, first date and first trip restored if it had moved them) | the trip was edited since, or a station visit was later dated from this trip in the app (the delete would silently unlink it) |
+| Import route | creates a route from OSM, on the chosen maps; optionally a trip | deletes the trip, then the route | any other trip uses the route, or the route was edited since |
+| Träwelling action | `import`, `ignore`, `apply_times`, `reimport`, `dismiss` | `import`: as "add trip"; `ignore`: removes the ignore, and the status returns at the next sweep; `apply_times`: restores the trip's previous times (the conflict notice itself does not come back) | `dismiss` and `reimport` change or remove the inbox row and are not undoable; their previews say so |
+
+**Confirmation is real where the client allows it.** The model is told to show the preview and
+ask, but nothing in a plain tool call proves the user saw it: the client's own permission
+prompt for `apply_change` shows a change id, not a diff. So `apply_change` asks the user itself
+when it can: on protocol revision `2026-07-28` the SDK lets a stateless tool request user input
+(an elicitation, through `InputRequiredException`; check `McpServer.IsMrtrSupported`). The
+question carries the change's summary and warnings; only "yes" applies it. With a client that
+cannot do this, `apply_change` proceeds as a normal call — the model-mediated confirmation,
+the audit log and undo are the safety net there. Whether Claude Code and Claude Desktop answer
+these requests today is to be tested in rollout step 4, not assumed.
 
 Warnings `prepare_add_trip` must produce:
 - a trip on the same route on the same day already exists;
@@ -145,17 +187,19 @@ Warnings `prepare_add_trip` must produce:
 - a pending Träwelling inbox status overlaps — importing that is better than adding a manual trip;
 - the trip's date is in the future, or its times are inconsistent with the date.
 
-## 7. Server instructions (sent at initialize)
+## 7. Server instructions
 
-Short, and only what the model cannot guess:
+Short, and only what the model cannot guess. Each rule here is repeated where it applies — in
+the description of the tool it governs — since not every client passes instructions on (§2).
 
 > OVDB records public-transport trips. A **route** is a line geometry (from OSM) with a name,
 > type and operator; a **trip** is one ride on a route on a date, optionally with times; a
 > **map** is a user's collection of routes; a **region** is an OSM area (country, province…).
-> Count trips once: a trip can appear on several maps. Distances are km, per route. Resolve
-> names with `resolve` before using ids. "Visited" has levels: got on/off, stopped, or only
-> passed — report which. Every write is `prepare_*` → show the user the preview → `apply_change`
-> only after they agree. Never invent geometry: if no OSM relation fits, say so.
+> Count trips once: a trip can appear on several maps. Distances are km, per route. Times are
+> local clock times at the station. Resolve names with `resolve` before using ids. "Visited"
+> has levels: got on/off, stopped, or only passed — report which. Every write is `prepare_*` →
+> show the user the preview → `apply_change` only after they agree. Never invent geometry: if
+> no OSM relation fits, say so.
 
 ## 8. Tools (v1)
 
@@ -180,6 +224,15 @@ and type, whether the user has visited a station.
 - With `group_by` — `year`, `month`, `weekday`, `hour`, `route_type`, `operator`, `country`,
   `region`, `route`, `line_number`: one row per group with `metrics` from `count`, `km`,
   `hours`, `avg_speed_kmh`, `avg_departure_delay_min`, `avg_arrival_delay_min`, `distinct_routes`.
+- **Groups can overlap, and the result says when they do.** A route lies in every region it
+  crosses, so with `country` or `region` a cross-border trip appears in each of its groups with
+  its whole distance: the rows do not add up to the total. Likewise a route with two operators.
+  Such a result carries `"groups_overlap": true`, the distinct total alongside, and one line
+  saying why. `year`, `month`, `weekday`, `hour`, `route_type` and `route` never overlap.
+- Punctuality needs no tool of its own: the delay metrics, grouped by operator, year or route.
+- How it runs: one narrow SQL query for the filtered trips (no geometry), aggregated in memory.
+  A user has thousands of trips, not millions, and it keeps the grouping provider-neutral. The
+  `stations` filter goes through the matcher's in-memory index, not SQL.
 
 **`get_journey(date? | trip_ids?)`** — the trips of one day (or the given ones) in time order,
 with transfer times between them and the stations where they connect. A journey is how people
@@ -192,8 +245,9 @@ user's trips reached it by each evidence level, and the latest one. With a singl
 themselves are listed too. For a region: visited and unvisited stations with counts per visit
 level; unvisited stations reuse the query behind `StatsController.GetMissingStations`.
 
-**`get_summary(map?, year?)`** — the existing year-in-review, achievements and punctuality
-results, from the code behind `StatsController`, trimmed to what reads well as text.
+**`get_achievements(map?)`** — the user's achievements and progress towards the next ones, from
+the existing `AchievementService`. (Year-in-review is not a tool in v1: its logic sits inside
+`StatsController`, and `query_trips` answers the same questions; see §10.)
 
 ### Planning
 
@@ -227,8 +281,9 @@ already has one.
 All return a pending change (§6). Write scope required.
 
 **`prepare_add_trip(route_id, date, start_time?, end_time?, tags?, properties?, extra_maps?)`** —
-a trip on an existing route. Goes through the same save path as `PUT api/routes/instances`.
-Undo deletes the trip, and reverts any station visits it marked.
+a trip on an existing route (one that is on the user's maps; `extra_maps` are the user's own).
+Times are clock-face times at the station. Goes through the same save path as
+`PUT api/routes/instances`. Undo deletes the trip, and reverts any station visits it marked.
 
 **Station visits, always confirmed.** The web app answers a saved trip with station suggestions
 (`stationSuggestions`, never stored); the preview carries the same proposals: the route's
@@ -237,27 +292,22 @@ whether it is new or would only move a first date earlier. Stations the line mer
 never proposed. The model shows them and asks; `apply_change(change_id, station_visits)` then
 takes `none` (the default), `all`, or a list of station ids. The visits are written through
 `StationVisitService.MarkFromTripAsync`, dated from the trip, and their prior state goes into
-`Before`, so undo restores them.
+the change's `Result`, so undo restores them.
 
 **`prepare_import_route(osm_relation_id, from_stop, to_stop, route_type, maps?, date?)`** — a new
 route from an OSM section, through the same path as `POST api/importer/addRoute`, including
 region assignment. `addRoute` puts the route on the user's default map; `maps` and
-`route_type` are set in the same change, so the route never sits half-configured. Can be combined with a trip in one change (`then_add_trip`), the usual case.
-Undo deletes the route only if no other trip has been added to it since.
-
-**`prepare_edit_routes(route_ids, changes)`** — bulk edits across many routes; the preview lists
-each route's before and after. Undo restores every route's previous values. `PUT
-api/routes/editmultiple` supports route type, maps and the date of a single-trip route today;
-v1 adds operator and line number to the shared service (§9), since those are what "fix
-incomplete data" mostly needs.
+`route_type` are set in the same change, so the route never sits half-configured. Can be
+combined with a trip in one change (`then_add_trip`), the usual case. Undo deletes the route
+only if no other trip has been added to it since.
 
 **`prepare_traewelling_action(status_id, action, route_id?)`** — `import` (onto a route),
-`ignore`, `apply_times`, `reimport`, `dismiss`. Undo: `ignore` and `apply_times` can be undone;
-`import` can be undone by deleting the trip — the status is then no longer imported, and the
-next sweep (or a resync, for an old status) puts it back in the inbox; the preview states which.
+`ignore`, `apply_times`, `reimport`, `dismiss`. Undo per §6; undoing an `import` deletes the
+trip — the status is then no longer imported, and the next sweep (or a resync, for an old
+status) puts it back in the inbox. The preview states what undo will and will not do.
 
-**`apply_change(change_id, station_visits?)`**, **`undo_change(change_id)`**,
-**`list_changes(limit?)`**.
+**`apply_change(change_id, station_visits?)`** — asks the user to confirm where the client
+supports it (§6). **`undo_change(change_id)`**, **`list_changes(limit?)`**.
 
 `prepare_add_trip` and `prepare_import_route` include a rendered preview (below): the new
 route or trip drawn over the user's existing routes. The model can see a wrong OSM section — a
@@ -307,32 +357,38 @@ asking again is free.
 
 Offered in the client's prompt picker, each a short template that names the tools to use:
 "Year in review", "Plan a day out with new stations from …", "Triage my Träwelling inbox",
-"Find and fix incomplete data" (routes without type, operator or region; trips without times).
+"Find incomplete data" (routes without type, operator or region; trips without times — listed
+with links to fix them in the app, since bulk edits are not in v1).
 
 ## 9. Groundwork in the existing code
 
-Before the tools, so the rules stay in one place:
+So the rules stay in one place. Only the last two groups change existing behaviour's home, and
+they are needed only when their tools are built (§12) — the read-only slice needs none of it.
 
+New code, touching nothing that exists:
+- **`TripQueryService`**: the filter and aggregation behind `query_trips`. The stats endpoints
+  can move onto it later; v1 does not touch them.
+- **`MapRenderService`**: projection, simplification and drawing, built from what
+  `ImagesController` does for the badge.
+
+Needed for the OSM tools:
+- **`OsmLineService`**: `ImporterController`'s find, network, stops, read-section and addRoute
+  logic, called by the controller and the OSM tools; holds the per-user OSM limit (§3).
+
+Needed for the write tools:
 - **`RouteInstanceService`**: the body of `RoutesController.UpdateInstance` (validation,
   ownership, maps, properties, Träwelling status linking, station suggestions), called by both
   the controller and `prepare_add_trip`/`apply_change`.
-- **`OsmLineService`**: `ImporterController`'s find, network, stops, read-section and addRoute
-  logic, called by the controller and the OSM tools.
-- **`RouteBulkEditService`**: `RoutesController.UpdateMultipleRoutes`, extended with operator and line
-  number.
-- **`TripQueryService`**: the filter and aggregation behind `query_trips`. The stats endpoints
-  can move onto it later; v1 does not touch them.
 - A `ValidateOnly` mode (or a dry-run result type) on the save paths, so `prepare_*` runs the
   exact validation without writing.
-- **`MapRenderService`**: projection, simplification and drawing, built from what
-  `ImagesController` does for the badge.
+- `PUT api/routes/{id}` refuses to remove a route's last map (§4).
 
 **Database portability.** The order relative to the Postgres migration
 (`docs/postgres-migration-plan.md`) hardly matters: that plan replaces all migrations with one
 baseline generated from the model, so tables added before it are simply part of the baseline.
 Two rules keep it that way:
 - No raw SQL and no provider-specific `EF.Functions` (the codebase has none today). JSON columns
-  (`McpChanges.Request`/`Preview`/`Before`) are plain strings, not `json`/`jsonb`.
+  (`McpChanges.Request`/`Preview`/`Result`) are plain strings, not `json`/`jsonb`.
 - All name matching (`resolve`, the name filters in `query_trips`) goes through one helper. On
   Postgres, text comparison is case-sensitive; the plan still has to choose between an ICU
   collation and `ILike`, and later adds `pg_trgm`/`unaccent`. With one helper, `resolve` follows
@@ -344,6 +400,10 @@ Two rules keep it that way:
   line): they belong on the read path of the unmerged `network-completion` branch
   (`docs/region-network-completion.md` there). Until that lands, nothing measures track km —
   no stopgap buffer-and-intersect that the branch would replace.
+- **Bulk route edits** (`prepare_edit_routes`): `PUT api/routes/editmultiple` only changes type,
+  maps and a single trip's date today; fixing incomplete data needs operator and line number
+  added first, and its undo (many routes, many fields) is the hardest. After v1 has been used.
+- **Year-in-review as a tool**: needs its logic moved out of `StatsController` first.
 - Deletes (beyond undo), managing maps and route types, station visit marking on its own (only
   as part of adding a trip, confirmed), Telegram.
 - OAuth 2.1 (§3).
@@ -353,19 +413,23 @@ Two rules keep it that way:
 ## 11. Testing (OV_DB.Tests)
 
 - Token handler: hash match, revoked, read-only token on a write tool, wrong scheme on `/mcp`
-  and PAT on `/api`.
-- `query_trips`: a trip on two maps counted once; override distance; grouping by year across a
-  timezone boundary.
+  and PAT on `/api`; an admin's token carries no `admin` claim.
+- `query_trips`: a trip on two maps counted once; override distance; times come out exactly as
+  stored; a cross-border trip appears in both countries with `groups_overlap` set and the
+  distinct total beside it; no query selects a `LineString`.
 - Evidence: a station reached only by proximity is never reported as stopped; a `StationVisit`
   naming the trip upgrades it.
 - Changes: apply re-validates; expired and foreign changes fail; undo refuses after a later edit;
-  undo of an imported route refuses once another trip uses it.
+  undo of an imported route refuses once another trip uses it; undo of an added trip refuses
+  when a station visit was since dated from it. `apply_change` with a client that supports user
+  input applies only on "yes"; without, it applies directly.
 - `prepare_add_trip` warnings: same route same day, overlapping time window, pending inbox status.
 - Station visits on add: `none` writes nothing, a list writes only those, undo restores a visit
   whose first date the trip had moved earlier.
 - `station_history` with several ids returns one row per id, unknown ids reported, not dropped.
-- Rate limits: the seventh uncached OSM call in a minute is a tool error with a wait time; a
-  cache hit is not counted.
+- Rate limits: the seventh uncached OSM lookup in a minute is a tool error with a wait time; a
+  cache hit is not counted; a third concurrent Overpass request waits.
+- Route PUT refuses to remove the last of the user's maps.
 - `render_map`: bounds fit the subject, an empty subject says so instead of drawing a blank map,
   output stays within the size cap, no two labels overlap, an `EntryExit` station in view is
   always labelled.
@@ -373,11 +437,25 @@ Two rules keep it that way:
 
 ## 12. Rollout
 
-1. Groundwork services (§9), with the controllers switched over and behaviour unchanged.
-2. Tokens, rate limits, the `/mcp` endpoint, read tools, server instructions. Try it from Claude
-   Code against the dev database.
-3. `render_map`.
-4. `McpChanges` and the write tools, with their rendered previews; profile page for tokens and
-   the change log.
+Usable early, risky last: nothing existing is touched until step 4.
+
+1. **A read-only slice.** Tokens (table, scheme, profile page), `Mcp:Enabled`, the HTTP rate
+   limit, `/mcp`, server instructions, and four tools: `get_profile`, `resolve`, `query_trips`,
+   `station_history`. All new code. Use it from Claude Code against the dev database.
+2. **The rest of the reads:** `get_journey`, `get_achievements`, `traewelling_inbox`,
+   `render_map`.
+3. **OSM:** `OsmLineService` (controller switched over, behaviour unchanged), the Overpass
+   concurrency cap, `osm_find_lines`, `osm_line_stops`, `line_history`.
+4. **Writes:** `RouteInstanceService` and the last-map guard, `McpChanges`, the three change
+   kinds with their undo and rendered previews, the change log on the profile page. Test here
+   whether Claude Code and Claude Desktop answer the confirmation request (§6).
 5. MCP prompts; production.
-6. Later: OAuth for claude.ai, then the network tools once `network-completion` is merged.
+6. Later: bulk route edits, OAuth for claude.ai, then the network tools once
+   `network-completion` is merged.
+
+**After every step, the same questions.** A fixed list of about fifteen real ones, asked through
+Claude Code and judged by hand — "how many km by tram in 2025, per operator?", "which stations
+in Gelderland have I only passed?", "what did I do on 3 May?", "have I been to Winterswijk, and
+how?", "which countries did I travel in last year?" (the overlap case). Wrong tool, wrong
+arguments or a wrong reading of the result means a tool description or result shape needs work;
+that is how the descriptions get tuned, not by guessing.
