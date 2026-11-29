@@ -19,11 +19,11 @@ namespace OV_DB.Mcp.Rendering;
 public sealed record DiagramSubject(DiagramRequest Request, int Routes, int Trips, List<string> Notes);
 
 /// <summary>
-/// Turns a subject — a set of trips, one journey, a handful of stations — into what the renderer
+/// Turns a subject — a set of trips, one journey, a handful of stations, a planned line — into what the renderer
 /// draws. The one part of the MCP server that reads route geometry, which is why it lives here and
 /// not with the read tools (those must never select a line: McpTripQueryTests guards that).
 /// </summary>
-public class DiagramDataService(OVDBDatabaseContext dbContext, TripQueryService trips, IStationTripMatcher matcher, IMatcherWarmupQueue warmupQueue)
+public class DiagramDataService(OVDBDatabaseContext dbContext, TripQueryService trips, IStationTripMatcher matcher, IMatcherWarmupQueue warmupQueue, OsmLineReader osmLines)
 {
     /// <summary>Above this a picture is a scribble and the geometry is hundreds of megabytes.</summary>
     public const int MaxRoutes = 2500;
@@ -292,6 +292,115 @@ public class DiagramDataService(OVDBDatabaseContext dbContext, TripQueryService 
         return new DiagramSubject(new DiagramRequest(lines, stations, legend), drawnRoutes, 0, notes);
     }
 
+    // ---- a planned line ---------------------------------------------------------------------------
+
+    /// <summary>The planned line's colour when OpenStreetMap gives none: unlike any route type's usual one.</summary>
+    private const string PlannedColour = "#8E24AA";
+
+    public async Task<DiagramSubject> ForLineAsync(int userId, long? relationId, long? fromStop, long? toStop, string? date, CancellationToken cancellationToken)
+    {
+        if (relationId == null)
+        {
+            throw new McpException("A line diagram needs osm_relation_id (from osm_find_lines).");
+        }
+        var relation = await osmLines.RelationAsync(relationId.Value, date, userId, cancellationToken);
+        var section = OsmLineReader.Section(relation, fromStop, toStop);
+        var matched = await osmLines.MatchAsync(section, cancellationToken);
+
+        var stationIds = matched.Where(m => m != null).Select(m => m!.StationId).Distinct().ToList();
+        var visits = await dbContext.StationVisits.AsNoTracking()
+            .Where(v => v.UserId == userId && stationIds.Contains(v.StationId))
+            .Select(v => new { v.StationId, v.FirstEntryExitDate })
+            .ToDictionaryAsync(v => v.StationId, cancellationToken);
+
+        // Which of the user's routes reach each station: for the dot (reached or not) and to draw
+        // those routes underneath, so the plan is seen against what is already theirs.
+        var reached = new Dictionary<int, int>();
+        var routeIds = new HashSet<int>();
+        if (stationIds.Count > 0)
+        {
+            await StationEvidence.EnsureIndexAsync(matcher, warmupQueue, userId, cancellationToken);
+            foreach (var stationId in stationIds)
+            {
+                var found = await matcher.FindStationTripsAsync(userId, stationId, cancellationToken);
+                reached[stationId] = found.Offered.Count;
+                routeIds.UnionWith(found.Offered.Select(c => c.RouteId));
+            }
+        }
+
+        var stations = new List<DiagramStation>();
+        var drawn = new HashSet<int>();
+        for (var i = 0; i < section.Count; i++)
+        {
+            var stop = section[i];
+            var end = i == 0 || i == section.Count - 1;
+            if (matched[i] is not { } station)
+            {
+                stations.Add(new DiagramStation(OsmLineReader.StopName(stop), stop.Lat, stop.Lon, DiagramStationStyle.Plain, end ? 0 : 4000 + i, MustLabel: end));
+                continue;
+            }
+            if (!drawn.Add(station.StationId))
+            {
+                continue;
+            }
+            var style = visits.TryGetValue(station.StationId, out var visit)
+                ? visit.FirstEntryExitDate.HasValue ? DiagramStationStyle.GotOnOff : DiagramStationStyle.Stopped
+                : reached.GetValueOrDefault(station.StationId) > 0 ? DiagramStationStyle.Passed : DiagramStationStyle.NotVisited;
+            // The ends first, then what the plan would add (the stations without a record), then the
+            // known ones for orientation. The stop's own position, so the dot sits on the line.
+            var rank = style switch
+            {
+                DiagramStationStyle.NotVisited or DiagramStationStyle.Passed => 1000,
+                DiagramStationStyle.GotOnOff => 2000,
+                _ => 3000
+            };
+            stations.Add(new DiagramStation(station.StationName, stop.Lat, stop.Lon, style, end ? 0 : rank + i, MustLabel: end));
+        }
+
+        var notes = new List<string>();
+        IReadOnlyList<DiagramPoint> track =
+            osmLines.ReadSection(relation, fromStop, toStop).GeoJson?.Features.FirstOrDefault()?.Geometry is GeoJSON.Net.Geometry.LineString mapped
+                ? mapped.Coordinates.Select(position => new DiagramPoint(position.Longitude, position.Latitude)).ToList()
+                : [];
+        if (track.Count < 2)
+        {
+            track = section.Select(s => new DiagramPoint(s.Lon, s.Lat)).ToList();
+            notes.Add("OpenStreetMap has no track for this section: the stops are joined by straight lines.");
+        }
+        if (track.Count < 2)
+        {
+            throw new McpException("This line has a single stop and no track in OpenStreetMap: there is nothing to draw.");
+        }
+
+        var view = ViewAround(track.Select(p => new Coordinate(p.Lon, p.Lat)));
+        var lines = new List<DiagramLine>();
+        var drawnRoutes = 0;
+        foreach (var route in await LoadLinesAsync(routeIds.Take(MaxRoutes).ToList(), cancellationToken))
+        {
+            var before = lines.Count;
+            lines.AddRange(Clip(route.Line, view).Select(piece => new DiagramLine(Points(piece), FallbackColour)));
+            drawnRoutes += lines.Count > before ? 1 : 0;
+        }
+        // Last, so it lies on top of the user's own routes.
+        var colour = Colour(relation.Tags.GetValueOrDefault("colour")) ?? PlannedColour;
+        lines.Add(new DiagramLine(track, colour, Dashed: true));
+
+        var name = relation.Tags.GetValueOrDefault("ref") ?? relation.Tags.GetValueOrDefault("name");
+        var legend = new List<DiagramLegendEntry>
+        {
+            new(string.IsNullOrWhiteSpace(name) ? "the line (OpenStreetMap)" : $"line {name} (OpenStreetMap)", colour, Dashed: true)
+        };
+        if (drawnRoutes > 0)
+        {
+            legend.Add(new DiagramLegendEntry("the user's routes", FallbackColour));
+        }
+        AddStationLegend(legend, stations);
+
+        notes.Add("Dashed is the line as mapped in OpenStreetMap, not a ride. A station drawn as 'a route of theirs reaches it' has no visit record: whether a train stopped there is not known.");
+        notes.Add("Line and stops: OpenStreetMap (© OpenStreetMap contributors, ODbL).");
+        return new DiagramSubject(new DiagramRequest(lines, stations, legend), drawnRoutes, 0, notes);
+    }
+
     // ---- shared ----------------------------------------------------------------------------------
 
     private async Task<List<RouteLine>> LoadLinesAsync(List<int> routeIds, CancellationToken cancellationToken)
@@ -400,9 +509,17 @@ public class DiagramDataService(OVDBDatabaseContext dbContext, TripQueryService 
         {
             legend.Add(new DiagramLegendEntry("visited, did not get on or off", Station: DiagramStationStyle.Stopped));
         }
+        if (stations.Any(s => s.Style == DiagramStationStyle.Passed))
+        {
+            legend.Add(new DiagramLegendEntry("a route of theirs reaches it, no visit", Station: DiagramStationStyle.Passed));
+        }
         if (stations.Any(s => s.Style == DiagramStationStyle.NotVisited))
         {
             legend.Add(new DiagramLegendEntry("not visited", Station: DiagramStationStyle.NotVisited));
+        }
+        if (stations.Any(s => s.Style == DiagramStationStyle.Plain))
+        {
+            legend.Add(new DiagramLegendEntry("stop, not an OVDB station", Station: DiagramStationStyle.Plain));
         }
     }
 

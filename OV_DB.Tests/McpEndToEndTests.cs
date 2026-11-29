@@ -27,7 +27,8 @@ public class McpEndToEndTests
 {
     /// <summary>Every tool the server offers. A new one is added here on purpose, not by accident.</summary>
     private static readonly string[] ExpectedTools =
-        ["get_profile", "resolve", "query_trips", "get_journey", "station_history", "get_achievements", "traewelling_inbox", "render_map"];
+        ["get_profile", "resolve", "query_trips", "get_journey", "station_history", "get_achievements", "traewelling_inbox", "render_map",
+         "osm_find_lines", "osm_line_stops", "line_history"];
 
     private static async Task<IHost> StartAsync(bool enabled = true)
     {
@@ -46,6 +47,11 @@ public class McpEndToEndTests
                     services.AddScoped<IStationTripMatcher, StationTripMatcher>();
                     services.AddSingleton<IMatcherIndexCache, MatcherIndexCache>();
                     services.AddSingleton<IMatcherWarmupQueue, MatcherWarmupQueue>();
+                    // OpenStreetMap answered from memory: no test reaches the network.
+                    services.AddSingleton<IOverpassService>(OsmTestData.Overpass());
+                    services.AddKeyedSingleton<Microsoft.Extensions.Caching.Memory.IMemoryCache>("OsmCache",
+                        (_, _) => new Microsoft.Extensions.Caching.Memory.MemoryCache(new Microsoft.Extensions.Caching.Memory.MemoryCacheOptions { SizeLimit = 100_000 }));
+                    services.AddSingleton<IOsmLineService, OsmLineService>();
                     // As in Startup: the app's JWT scheme is the default, the MCP scheme sits beside it.
                     services.AddAuthentication(options =>
                     {
@@ -148,6 +154,31 @@ public class McpEndToEndTests
         Assert.Contains("\"key\":\"2025\",\"count\":4,\"distinct_routes\":4", Text(myTrips));
         // The other user sees their one trip and none of the eight.
         Assert.Contains("\"total\":{\"count\":1,", Text(theirTrips));
+    }
+
+    [Fact]
+    public async Task TheOsmToolsAreCalledByTheNamesAModelSees_AndSayTheyReachOutside()
+    {
+        using var host = await StartAsync();
+        await using var client = await ConnectAsync(host, await TokenAsync(host));
+
+        var tools = await client.ListToolsAsync();
+        var find = tools.Single(t => t.Name == "osm_find_lines");
+        var stops = await client.CallToolAsync("osm_line_stops", new Dictionary<string, object> { ["osm_relation_id"] = OsmTestData.Relation });
+        var found = await client.CallToolAsync("osm_find_lines", new Dictionary<string, object> { ["ref"] = "RE 99", ["operator"] = "Arriva" });
+
+        // "ref" and "operator" are C# keywords; the model must still see them plainly.
+        var schema = find.ProtocolTool.InputSchema.GetRawText();
+        Assert.Contains("\"ref\"", schema);
+        Assert.Contains("\"operator\"", schema);
+        Assert.DoesNotContain("@", schema);
+        Assert.True(find.ProtocolTool.Annotations?.OpenWorldHint);
+        Assert.False(tools.Single(t => t.Name == "query_trips").ProtocolTool.Annotations?.OpenWorldHint);
+        Assert.NotEqual(true, stops.IsError);
+        Assert.Contains("\"osm_stop_id\":102", Text(stops));
+        Assert.Contains("\"visited\":\"got_on_off\"", Text(stops));
+        Assert.NotEqual(true, found.IsError);
+        Assert.Contains("\"searched\":{\"ref\":\"RE 99\",\"operator\":\"Arriva\"}", Text(found));
     }
 
     [Fact]

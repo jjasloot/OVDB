@@ -90,6 +90,12 @@ public interface IStationTripMatcher
     Task<StationTrips> FindStationTripsAsync(int userId, int stationId, CancellationToken cancellationToken = default);
     Task<IReadOnlyList<StationCandidate>> FindStationsForTripAsync(int userId, int routeInstanceId, CancellationToken cancellationToken = default);
     Task<IReadOnlyList<StationCandidate>> MatchStopsAsync(IEnumerable<StopPoint> stops, CancellationToken cancellationToken = default);
+    /// <summary>
+    /// The same match kept per stop: for each stop, in the order given, the station it is — or null
+    /// where it is none. For a caller that shows the calling pattern itself rather than the
+    /// stations it adds up to.
+    /// </summary>
+    Task<IReadOnlyList<StationCandidate>> MatchEachStopAsync(IReadOnlyList<StopPoint> stops, CancellationToken cancellationToken = default);
 
     /// <summary>
     /// Whether the route index is already built for the data as it stands, answered without
@@ -324,15 +330,43 @@ public class StationTripMatcher(OVDBDatabaseContext dbContext, IMatcherIndexCach
     /// </remarks>
     public async Task<IReadOnlyList<StationCandidate>> MatchStopsAsync(IEnumerable<StopPoint> stops, CancellationToken cancellationToken = default)
     {
+        var matched = new Dictionary<int, StationCandidate>();
+        // Stops arrive in the order the relation lists them, which is the order they are ridden in.
+        // Keeping it means the suggestion list reads like the journey instead of like an index.
+        var order = new List<int>();
+
+        foreach (var station in await MatchEachStopAsync(stops.ToList(), cancellationToken))
+        {
+            if (station == null)
+            {
+                continue;
+            }
+            if (!matched.TryGetValue(station.StationId, out var existing))
+            {
+                matched[station.StationId] = station;
+                order.Add(station.StationId);
+            }
+            else if (station.DistanceMetres < existing.DistanceMetres)
+            {
+                matched[station.StationId] = station;
+            }
+        }
+
+        return order.Select(id => matched[id]).ToList();
+    }
+
+    public async Task<IReadOnlyList<StationCandidate>> MatchEachStopAsync(IReadOnlyList<StopPoint> stops, CancellationToken cancellationToken = default)
+    {
         // Only the station index: a calling pattern says nothing about route geometry, so building
         // it here would be hundreds of megabytes read to answer a question about points.
         var index = await GetStationIndexAsync(cancellationToken);
 
         // Geometry first, names afterwards. The name rule needs the database and a calling pattern
         // runs to dozens of stops, so this is one query where it used to be one per stop.
-        var picks = new List<(StopPoint Stop, int StationId, double Distance)>();
-        foreach (var stop in stops)
+        var picks = new (int StationId, double Distance)?[stops.Count];
+        for (var i = 0; i < stops.Count; i++)
         {
+            var stop = stops[i];
             StationPoint? best = null;
             var bestDistance = double.MaxValue;
 
@@ -349,53 +383,37 @@ public class StationTripMatcher(OVDBDatabaseContext dbContext, IMatcherIndexCach
 
             if (best != null)
             {
-                picks.Add((stop, best.Value.StationId, bestDistance));
+                picks[i] = (best.Value.StationId, bestDistance);
             }
         }
 
-        if (picks.Count == 0)
+        var results = new StationCandidate[stops.Count];
+        var pickedIds = picks.Where(p => p.HasValue).Select(p => p.Value.StationId).Distinct().ToList();
+        if (pickedIds.Count == 0)
         {
-            return [];
+            return results;
         }
 
-        var pickedIds = picks.Select(p => p.StationId).Distinct().ToList();
         var names = await dbContext.Stations.AsNoTracking()
             .Where(s => pickedIds.Contains(s.Id))
             .Select(s => new { s.Id, s.Name })
             .ToDictionaryAsync(s => s.Id, s => s.Name, cancellationToken);
 
-        var matched = new Dictionary<int, double>();
-        // Stops arrive in the order the relation lists them, which is the order they are ridden in.
-        // Keeping it means the suggestion list reads like the journey instead of like an index.
-        var order = new List<int>();
-
-        foreach (var (stop, stationId, distance) in picks)
+        for (var i = 0; i < stops.Count; i++)
         {
-            if (!names.TryGetValue(stationId, out var name))
+            if (picks[i] is not { } pick || !names.TryGetValue(pick.StationId, out var name))
             {
                 continue;
             }
 
             // Beyond the tight radius, only take it if the names agree.
-            if (distance > StopMatchMetres && !NameMatches(name, stop.Name))
+            if (pick.Distance > StopMatchMetres && !NameMatches(name, stops[i].Name))
             {
                 continue;
             }
-
-            if (!matched.TryGetValue(stationId, out var existing))
-            {
-                matched[stationId] = distance;
-                order.Add(stationId);
-            }
-            else if (distance < existing)
-            {
-                matched[stationId] = distance;
-            }
+            results[i] = new StationCandidate(pick.StationId, name, VisitEvidence.Stopover, pick.Distance);
         }
-
-        return order
-            .Select(id => new StationCandidate(id, names[id], VisitEvidence.Stopover, matched[id]))
-            .ToList();
+        return results;
     }
 
     /// <summary>

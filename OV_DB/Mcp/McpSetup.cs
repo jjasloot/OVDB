@@ -40,7 +40,9 @@ public static class McpSetup
         "local clock times at the station, without an offset. Resolve names to ids with `resolve` before " +
         "using them in filters. \"Visited\" has levels: got on/off, stopped, or only passed nearby — " +
         "report which, and never turn \"passed nearby\" into \"stopped\". For a picture use `render_map`: it draws a " +
-        "diagram of lines and station names, not a map. This server is read-only.";
+        "diagram of lines and station names, not a map. To plan a ride on a line the user may not know, find it in " +
+        "OpenStreetMap with `osm_find_lines`, then `line_history` says per stop what is known of the user there — per " +
+        "station, never per stretch of track. This server is read-only.";
 
     /// <summary>
     /// How tool results are written: snake_case, and empty fields dropped so a result costs the
@@ -63,6 +65,8 @@ public static class McpSetup
         services.AddScoped<IMcpTokenService, McpTokenService>();
         services.AddScoped<TripQueryService>();
         services.AddScoped<McpLookups>();
+        services.AddScoped<StationFacts>();
+        services.AddScoped<OsmLineReader>();
         services.AddScoped<DiagramDataService>();
         services.AddSingleton<IDiagramRenderer, DiagramRenderer>();
         services.AddSingleton<DiagramCache>();
@@ -127,6 +131,7 @@ public static class McpSetup
             .WithTools<OverviewTools>(JsonOptions)
             .WithTools<TripTools>(JsonOptions)
             .WithTools<StationTools>(JsonOptions)
+            .WithTools<OsmTools>(JsonOptions)
             .WithTools<AchievementTools>(JsonOptions)
             .WithTools<TraewellingTools>(JsonOptions)
             .WithTools<MapTools>(JsonOptions);

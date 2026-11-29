@@ -168,8 +168,11 @@ internal static class McpTestData
     public static async Task<TripTools> TripToolsAsync(OVDBDatabaseContext context) =>
         new(await TripsAsync(context), Lookups(context));
 
-    public static async Task<StationTools> StationToolsAsync(OVDBDatabaseContext context) =>
+    public static async Task<StationFacts> StationFactsAsync(OVDBDatabaseContext context) =>
         new(context, await MatcherAsync(context), new MatcherWarmupQueue(), Lookups(context));
+
+    public static async Task<StationTools> StationToolsAsync(OVDBDatabaseContext context) =>
+        new(context, await StationFactsAsync(context), Lookups(context));
 
     public static async Task<OverviewTools> OverviewToolsAsync(OVDBDatabaseContext context) =>
         new(context, await TripsAsync(context), Lookups(context));

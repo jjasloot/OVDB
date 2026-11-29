@@ -21,7 +21,8 @@ public class McpDiagramDataTests
     {
         var context = await SeedAsync();
         var matcher = await MatcherAsync(context);
-        return (new DiagramDataService(context, new TripQueryService(context, matcher, new MatcherWarmupQueue()), matcher, new MatcherWarmupQueue()), context);
+        return (new DiagramDataService(context, new TripQueryService(context, matcher, new MatcherWarmupQueue()), matcher, new MatcherWarmupQueue(),
+            new OsmLineReader(OsmTestData.Service(OsmTestData.Overpass()), matcher)), context);
     }
 
     [Fact]
@@ -176,7 +177,8 @@ public class McpRenderMapToolTests
     {
         var context = await SeedAsync();
         var matcher = await MatcherAsync(context);
-        var data = new DiagramDataService(context, new TripQueryService(context, matcher, new MatcherWarmupQueue()), matcher, new MatcherWarmupQueue());
+        var data = new DiagramDataService(context, new TripQueryService(context, matcher, new MatcherWarmupQueue()), matcher, new MatcherWarmupQueue(),
+            new OsmLineReader(OsmTestData.Service(OsmTestData.Overpass()), matcher));
         var renderer = new RecordingRenderer();
         return (new MapTools(context, data, renderer, new DiagramCache(TimeProvider.System), Lookups(context)), renderer, context);
     }

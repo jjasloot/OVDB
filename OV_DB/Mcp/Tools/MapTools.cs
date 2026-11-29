@@ -21,24 +21,31 @@ namespace OV_DB.Mcp.Tools;
 [McpServerToolType]
 public class MapTools(OVDBDatabaseContext dbContext, DiagramDataService data, IDiagramRenderer renderer, DiagramCache cache, McpLookups lookups)
 {
-    private static readonly string[] Subjects = ["trips", "journey", "stations"];
+    private static readonly string[] Subjects = ["trips", "journey", "stations", "line"];
 
-    [McpServerTool(Name = "render_map", Title = "Draw a diagram", ReadOnly = true, Idempotent = true, OpenWorld = false)]
+    // OpenWorld because of subject 'line', which reads the line from OpenStreetMap.
+    [McpServerTool(Name = "render_map", Title = "Draw a diagram", ReadOnly = true, Idempotent = true, OpenWorld = true)]
     [Description(
         "Draws a picture (PNG) of the user's travel: a diagram, not a map — lines and station names on a plain canvas, no " +
         "background. subject 'trips': the routes of the trips matching 'filter' (same filter as query_trips), coloured by " +
         "route type, with the stations the user visited along them. subject 'journey': one day ('date') or given trips " +
         "('trip_ids'), legs numbered in the order ridden, with times at the stations. subject 'stations': the given " +
         "'station_ids' coloured by whether the user has been there (got on/off, visited, or not), with their lines nearby. " +
+        "subject 'line': a line from OpenStreetMap ('osm_relation_id' from osm_find_lines, optionally the section 'from_stop' to " +
+        "'to_stop') drawn dashed over the user's own routes, its stops coloured by what is known of the user there — the " +
+        "picture to go with line_history. " +
         "Use it when a picture answers better than a table (\"where have I been in Germany?\", \"show my trip on 3 May\"); " +
         "for numbers use query_trips. An image costs tokens in proportion to its size: keep 'medium' unless detail is needed.")]
     public async Task<CallToolResult> RenderMap(
         ClaimsPrincipal? user,
-        [Description("What to draw: 'trips', 'journey' or 'stations'.")] string subject,
+        [Description("What to draw: 'trips', 'journey', 'stations' or 'line'.")] string subject,
         [Description("For subject 'trips': which trips, exactly as in query_trips. Leave out for everything (slow for a large history — prefer a region or a year).")] TripFilter? filter = null,
-        [Description("For subject 'journey': the day, YYYY-MM-DD.")] string? date = null,
+        [Description("For subject 'journey': the day, YYYY-MM-DD. For subject 'line': the line as OpenStreetMap had it that day (leave out for now).")] string? date = null,
         [Description("For subject 'journey', instead of date: the trips to draw (at most 50).")] int[]? trip_ids = null,
         [Description("For subject 'stations': station ids from resolve (at most 50).")] int[]? station_ids = null,
+        [Description("For subject 'line': the relation's id, from osm_find_lines.")] long? osm_relation_id = null,
+        [Description("For subject 'line': first stop of a section, an osm_stop_id from osm_line_stops.")] long? from_stop = null,
+        [Description("For subject 'line': last stop of the section.")] long? to_stop = null,
         [Description("'small', 'medium' (default, about 800×600) or 'large' (four times the area and the tokens).")] string? size = null,
         [Description("'light' (default) or 'dark'.")] string? theme = null,
         CancellationToken cancellationToken = default)
@@ -65,7 +72,7 @@ public class MapTools(OVDBDatabaseContext dbContext, DiagramDataService data, ID
 
         // Same question, same data: same picture. The data version makes a new trip or a newly
         // marked station show up at once rather than after the cache's five minutes.
-        var key = JsonSerializer.Serialize(new { userId, what, filter, date, trip_ids, station_ids, budget, dark, version = await DataVersionAsync(userId, cancellationToken) });
+        var key = JsonSerializer.Serialize(new { userId, what, filter, date, trip_ids, station_ids, osm_relation_id, from_stop, to_stop, budget, dark, version = await DataVersionAsync(userId, cancellationToken) });
         if (cache.TryGet<CallToolResult>(key, out var cached))
         {
             return cached;
@@ -76,6 +83,7 @@ public class MapTools(OVDBDatabaseContext dbContext, DiagramDataService data, ID
         {
             "trips" => await data.ForTripsAsync(userId, filter, dutch, cancellationToken),
             "journey" => await data.ForJourneyAsync(userId, date, trip_ids, dutch, cancellationToken),
+            "line" => await data.ForLineAsync(userId, osm_relation_id, from_stop, to_stop, date, cancellationToken),
             _ => await data.ForStationsAsync(userId, station_ids, cancellationToken)
         };
 

@@ -5,6 +5,7 @@ using Microsoft.AspNetCore.SpaServices.AngularCli;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Microsoft.IdentityModel.Tokens;
 using Microsoft.OData.Edm;
@@ -233,6 +234,10 @@ namespace OV_DB
             services.AddKeyedSingleton<Microsoft.Extensions.Caching.Memory.IMemoryCache>("OsmCache",
                 (_, _) => new Microsoft.Extensions.Caching.Memory.MemoryCache(
                     new Microsoft.Extensions.Caching.Memory.MemoryCacheOptions { SizeLimit = 100_000 }));
+            // Finding and reading lines in OpenStreetMap, for the web importer and the MCP tools.
+            // Singleton: it holds the per-user lookup budget of its limited callers.
+            services.TryAddSingleton(TimeProvider.System);
+            services.AddSingleton<IOsmLineService, OsmLineService>();
 
             // Throttle unauthenticated, guessable endpoints (login, refresh, register,
             // sharing-link name lookup) per client IP to blunt brute force / enumeration.

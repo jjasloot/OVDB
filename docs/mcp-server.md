@@ -1,7 +1,8 @@
 # OVDB MCP server — design
 
-Status: **steps 1 and 2 of the rollout (§12) are built** on branch `mcp-server` (2026-11-29):
-tokens, `/mcp`, and the eight read-only tools, `render_map` included. The rest is design. Reviewed against the code and the C#
+Status: **steps 1 to 3 of the rollout (§12) are built** on branch `mcp-server` (2026-11-29):
+tokens, `/mcp`, and the eleven read-only tools — the OSM ones and `render_map` included. The
+write tools (step 4) are design. Reviewed against the code and the C#
 SDK (2.4.0); where building step 1 changed a detail, the text below says what was built.
 
 An [MCP](https://modelcontextprotocol.io) server inside `OV_DB` so an AI assistant (Claude Code,
@@ -80,9 +81,11 @@ an Overpass call per stop. Three guards, each where the cost is — no per-tool-
   the partition key is a hash of the `Authorization` header itself (one budget per token); a
   request without one of our tokens shares its address's budget on its way to a 401.
 - **OSM, per user, inside `OsmLineService`** — 6 uncached Overpass-backed lookups a minute; cache
-  hits are free. Because the limit lives in the service, the refusal comes back as a normal
-  **tool error** ("OSM lookups are limited to 6 per minute; try again in 40 s"), which a model
-  reads and respects — a transport-level 429 tends to make it retry blindly.
+  hits (15 minutes) are free, and a lookup that found OpenStreetMap unreachable still counts.
+  Because the limit lives in the service, the refusal comes back as a normal **tool error**
+  ("OSM lookups are limited to 6 per minute; try again in 40 s"), which a model reads and
+  respects — a transport-level 429 tends to make it retry blindly. Only callers that pass a
+  user id are limited: the web importer is not.
 - **Overpass concurrency.** Already there: `OverpassService` holds a global semaphore
   (`Overpass:MaxConcurrentRequests`, 2 — about what a public instance gives one client), which
   protects the web importer and will cover the OSM tools too. Nothing to add.
@@ -278,24 +281,38 @@ the existing `AchievementService`. (Year-in-review is not a tool in v1: its logi
 
 ### Planning
 
-**`line_history(osm_relation_id, from_stop?, to_stop?)`** — for a planned line (or a section of
-it), its stops in order. Each stop is matched to an OVDB station (`MatchStopsAsync`) and carries:
-the user's `StationVisit` for it, and the user's trips that reached it with their evidence (§5).
-It does not merge these into "you have ridden this stretch": it lists the facts, and the model
-says, for example, "Zutphen and Winterswijk you got on or off at; Lichtenvoorde and Groenlo only
-show up as passed on the 2023 trip, so it may have run through without stopping".
+**`line_history(osm_relation_id, from_stop?, to_stop?, date?)`** — for a planned line (or the
+section between two of its stops, given as the `osm_stop_id`s that `osm_line_stops` lists), its
+stops in order. Each stop is matched to an OVDB station (`MatchEachStopAsync`) and carries: the
+user's `StationVisit` for it, and the user's trips that reached it, counted by evidence (§5),
+with the latest one. It does not merge these into "you have ridden this stretch": it lists the
+facts, and the model says, for example, "Zutphen and Winterswijk you got on or off at;
+Lichtenvoorde and Groenlo only show up as passed on the 2023 trip, so it may have run through
+without stopping". A `summary` counts the stations once each: got on/off, stopped, no visit but a
+trip reaches it, nothing known. At most 150 stops a call; a longer line is asked for in sections.
+The per-station facts are the ones `station_history` reports (`StationFacts`, shared).
 
 ### OSM
 
-Both reuse `ImporterController`'s Overpass queries through `OverpassService` (shared User-Agent,
-endpoint fallback, the `OsmCache`), moved into a service (§9).
+The only tools that reach outside OVDB (`openWorldHint: true`). They go through `OsmLineService`
+(§9), which holds what used to be `ImporterController`'s Overpass queries and relation parsing:
+shared User-Agent, endpoint fallback, the `OsmCache`. Every result names its source
+(© OpenStreetMap contributors, ODbL). An unreachable Overpass is a tool error ("try again in a
+minute"), never an empty answer.
 
-**`osm_find_lines(ref?, network?, operator?, station_id?, route_type?, date?)`** — route
-relations with id, name, ref, from, to, operator, network, colour and stop count. `date` uses
-Overpass's attic data, as the importer already does.
+**`osm_find_lines(ref?, network?, operator?, station_id?, route_type?, date?, limit?)`** — route
+relations with id, name, ref, from, to, operator, network, route type and colour. At least one
+of `ref` (exact), `network` (part of the name) or `station_id` is required; `operator` and
+`route_type` only narrow. `date` uses Overpass's attic data, as the importer already does.
+- `station_id` means "lines calling here": relations with a stop position or platform within
+  500 m of the OVDB station, listed trains first. This is a query the importer did not have.
+- Without a station the order is the importer's: nearest the middle of the Netherlands first.
+- No stop count per line: it would need every relation's member list. `osm_line_stops` on the
+  one chosen answers it.
 
 **`osm_line_stops(osm_relation_id, date?)`** — the relation's stops in order, each with its
-matched OVDB station id and whether the user has visited it. Input for `prepare_import_route`.
+`osm_stop_id`, its matched OVDB station id and the user's visit level there (absent for a stop
+that is no OVDB station — OVDB only has railway stations). Input for `prepare_import_route`.
 
 ### Träwelling
 
@@ -355,8 +372,12 @@ drawn and labelled, legend, notes). `subject` is one of:
 - `stations`: `station_ids`, coloured by visit level (unvisited ones drawn too, since that is
   the question), with the user's own lines through them in one muted colour, cut to the area
   the stations span;
-- `line` (with step 3): an OSM relation (section) from `line_history`, the planned line
-  dashed, its stops coloured by evidence (got on/off, stopped, passed only, never).
+- `line`: an OSM relation (`osm_relation_id`, optionally `from_stop`/`to_stop`) — the picture to
+  go with `line_history`. The line as mapped is dashed, in its OSM colour, on top of the user's
+  own routes that reach its stations (solid, muted, cut to the area). Stops are drawn by what
+  is known there: got on/off, visited, "a route of theirs reaches it, no visit", not visited,
+  and a plain dot for a stop that is no OVDB station. The two ends are always named; after
+  them, labels go first to the stations the ride would add.
 
 **A diagram, not a map.** No background at all: the lines, the user's visited stations, a scale
 bar and a legend on a plain canvas. Orientation comes from station names, and the user's own
@@ -416,9 +437,14 @@ New code, touching nothing that exists:
   consists of, and projection, simplification and drawing — the latter built from what
   `ImagesController` does for the badge.
 
-Needed for the OSM tools:
-- **`OsmLineService`**: `ImporterController`'s find, network, stops, read-section and addRoute
-  logic, called by the controller and the OSM tools; holds the per-user OSM limit (§3).
+Needed for the OSM tools (built):
+- **`OsmLineService`** (`OV_DB/Services/`): `ImporterController`'s find, network, stops and
+  read-section logic, called by the controller and the OSM tools; holds the per-user OSM limit
+  (§3). A relation is now parsed once and the parsed form cached (stops and the stitched track),
+  where the controller parsed the cached raw response on every request. `addRoute` stays in the
+  controller until `prepare_import_route` needs it (step 4).
+- **`IStationTripMatcher.MatchEachStopAsync`**: the stop match kept per stop (which station each
+  stop is, or none). `MatchStopsAsync` is now that list with the gaps and repeats taken out.
 
 Needed for the write tools:
 - **`RouteInstanceService`**: the body of `RoutesController.UpdateInstance` (validation,
@@ -494,8 +520,10 @@ Usable early, risky last: nothing existing is touched until step 4.
 2. **The rest of the reads:** `get_journey`, `get_achievements`, `traewelling_inbox`,
    `render_map`. **Built**, with tests, and exercised over HTTP against the seeded MariaDB.
    The only change to existing code: `TrawellingService` gained `GetStoredInboxAsync`.
-3. **OSM:** `OsmLineService` (controller switched over, behaviour unchanged), the Overpass
-   concurrency cap, `osm_find_lines`, `osm_line_stops`, `line_history`.
+3. **OSM:** `OsmLineService` (controller switched over, behaviour unchanged), `osm_find_lines`,
+   `osm_line_stops`, `line_history`, and `render_map`'s `line` subject. **Built**, with tests
+   (Overpass is faked in them), and tried against the real Overpass with one line and the seeded
+   database. Not moved yet: the importer's `addRoute`, which step 4 needs.
 4. **Writes:** `RouteInstanceService` and the last-map guard, `McpChanges`, the three change
    kinds with their undo and rendered previews, the change log on the profile page. Test here
    whether Claude Code and Claude Desktop answer the confirmation request (§6).

@@ -18,7 +18,7 @@ namespace OV_DB.Mcp.Tools;
 #pragma warning disable IDE1006, CA1707 // snake_case tool parameters: see TripTools
 
 [McpServerToolType]
-public class StationTools(OVDBDatabaseContext dbContext, IStationTripMatcher matcher, IMatcherWarmupQueue warmupQueue, McpLookups lookups)
+public class StationTools(OVDBDatabaseContext dbContext, StationFacts facts, McpLookups lookups)
 {
     public const int MaxStations = 50;
 
@@ -55,93 +55,15 @@ public class StationTools(OVDBDatabaseContext dbContext, IStationTripMatcher mat
             throw new McpException($"At most {MaxStations} stations in one call; got {ids.Count}.");
         }
         var dutch = await lookups.PrefersDutchAsync(userId, cancellationToken);
-        var regions = await lookups.RegionsAsync(cancellationToken);
+        var items = await facts.ForStationsAsync(userId, ids, dutch, ids.Count == 1 ? tripLimit : null, cancellationToken);
 
-        var stations = await dbContext.Stations.AsNoTracking()
-            .Where(s => ids.Contains(s.Id))
-            .Select(s => new { s.Id, s.Name })
-            .ToDictionaryAsync(s => s.Id, cancellationToken);
-        var regionRows = await dbContext.Stations.AsNoTracking()
-            .Where(s => ids.Contains(s.Id))
-            .SelectMany(s => s.Regions, (s, region) => new { s.Id, RegionId = region.Id })
-            .ToListAsync(cancellationToken);
-        var stationRegions = regionRows.ToLookup(r => r.Id, r => r.RegionId);
-        var visits = await dbContext.StationVisits.AsNoTracking()
-            .Where(v => v.UserId == userId && ids.Contains(v.StationId))
-            .ToDictionaryAsync(v => v.StationId, cancellationToken);
-
-        // The trips the visits name as "first", to say which trip that was rather than just an id.
-        var firstTripIds = visits.Values
-            .SelectMany(v => new[] { v.FirstStoppedRouteInstanceId, v.FirstEntryExitRouteInstanceId })
-            .Where(id => id.HasValue).Select(id => id!.Value).Distinct().ToList();
-        var firstTrips = firstTripIds.Count == 0
-            ? []
-            : await dbContext.RouteInstances.AsNoTracking()
-                .Where(ri => firstTripIds.Contains(ri.RouteInstanceId))
-                .Where(ri => ri.Route.RouteMaps.Any(rm => rm.Map.UserId == userId))
-                .Select(ri => new { ri.RouteInstanceId, ri.Date, ri.Route.Name, ri.Route.NameNL })
-                .ToDictionaryAsync(ri => ri.RouteInstanceId, cancellationToken);
-        string? FirstTrip(int? tripId) => tripId is { } id && firstTrips.TryGetValue(id, out var trip)
-            ? $"{McpLookups.Day(trip.Date)} {McpLookups.Pick(dutch, trip.Name, trip.NameNL)} (trip {id})"
-            : null;
-
-        var known = ids.Where(stations.ContainsKey).ToList();
-        if (known.Count > 0)
-        {
-            await StationEvidence.EnsureIndexAsync(matcher, warmupQueue, userId, cancellationToken);
-        }
-
-        var single = known.Count == 1 && ids.Count == 1;
-        var items = new List<StationHistoryItem>();
-        foreach (var id in known)
-        {
-            var visit = visits.GetValueOrDefault(id);
-            var found = await matcher.FindStationTripsAsync(userId, id, cancellationToken);
-            var reached = found.Offered
-                .Select(candidate => (Candidate: candidate, Evidence: StationEvidence.For(candidate, visit)))
-                .ToList();
-            var newestFirst = reached
-                .OrderByDescending(r => r.Candidate.Date)
-                .ThenByDescending(r => r.Candidate.StartTime ?? DateTime.MinValue)
-                .ToList();
-
-            var deepest = regions.Deepest(stationRegions[id]);
-            items.Add(new StationHistoryItem
-            {
-                Id = id,
-                Name = stations[id].Name,
-                Region = deepest is { } region ? regions.Path(region, dutch) : null,
-                Visit = visit == null ? null : new StationVisitInfo
-                {
-                    FirstStopped = McpLookups.Day(visit.FirstStoppedDate),
-                    FirstStoppedTrip = FirstTrip(visit.FirstStoppedRouteInstanceId),
-                    FirstGotOnOff = McpLookups.Day(visit.FirstEntryExitDate),
-                    FirstGotOnOffTrip = FirstTrip(visit.FirstEntryExitRouteInstanceId)
-                },
-                Visited = visit == null ? "no" : McpLookups.VisitLevel(visit),
-                Trips = reached.Count,
-                TripsByEvidence = reached.Count == 0 ? null : StationEvidence.All
-                    .Select(evidence => (evidence, Count: reached.Count(r => r.Evidence == evidence)))
-                    .Where(pair => pair.Count > 0)
-                    .ToDictionary(pair => pair.evidence, pair => pair.Count),
-                LatestTrip = newestFirst.Count > 0 && !single ? Trip(newestFirst[0].Candidate, newestFirst[0].Evidence, dutch) : null,
-                TripList = single ? newestFirst.Take(tripLimit).Select(r => Trip(r.Candidate, r.Evidence, dutch)).ToList() : null,
-                TripListTruncated = single && newestFirst.Count > tripLimit
-                    ? $"Showing the {tripLimit} most recent of {newestFirst.Count} trips; query_trips with this station and a date range lists the rest."
-                    : null,
-                OtherModesNearby = found.Withheld.Count > 0 ? found.Withheld.Count : null
-            });
-        }
-
-        var unknown = ids.Where(id => !stations.ContainsKey(id)).ToList();
+        var unknown = ids.Except(items.Select(i => i.Id)).ToList();
         return new StationHistoryResult
         {
             Stations = items,
             UnknownStationIds = unknown.Count > 0 ? unknown : null,
             Evidence = StationEvidence.Explanation,
-            Notes = items.Any(i => i.OtherModesNearby != null)
-                ? ["other_modes_nearby: trips by bus, tram or metro that pass within 300 m and are not counted, because a train reaches this station."]
-                : null
+            Notes = items.Any(i => i.OtherModesNearby != null) ? [StationFacts.OtherModesNote] : null
         };
     }
 
@@ -222,19 +144,6 @@ public class StationTools(OVDBDatabaseContext dbContext, IStationTripMatcher mat
             Notes = notes
         };
     }
-
-    private StationTripItem Trip(TripCandidate candidate, string evidence, bool dutch) => new()
-    {
-        TripId = candidate.RouteInstanceId,
-        Date = McpLookups.Day(candidate.Date),
-        Start = McpLookups.LocalTime(candidate.StartTime),
-        Route = candidate.RouteName,
-        RouteId = candidate.RouteId,
-        Ends = string.IsNullOrWhiteSpace(candidate.From) && string.IsNullOrWhiteSpace(candidate.To) ? null : $"{candidate.From} – {candidate.To}",
-        Type = McpLookups.Pick(dutch, candidate.RouteTypeName, candidate.RouteTypeNameNL),
-        Evidence = evidence,
-        Link = lookups.RouteTripsLink(candidate.RouteId)
-    };
 }
 
 public sealed class StationHistoryResult
