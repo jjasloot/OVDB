@@ -22,14 +22,10 @@ namespace OV_DB.Controllers
     [Authorize]
     public class ImporterController : ControllerBase
     {
-        private OVDBDatabaseContext _context;
-        private readonly IRouteRegionsService _routeRegionsService;
         private readonly IOsmLineService _osmLineService;
 
-        public ImporterController(OVDBDatabaseContext context, IRouteRegionsService routeRegionsService, IOsmLineService osmLineService)
+        public ImporterController(IOsmLineService osmLineService)
         {
-            _context = context;
-            _routeRegionsService = routeRegionsService;
             _osmLineService = osmLineService;
         }
 
@@ -92,76 +88,16 @@ namespace OV_DB.Controllers
             StatusCode(502, "OpenStreetMap could not be reached, please try again later");
 
         [HttpPost("addRoute")]
-        public async Task<ActionResult<Route>> ImportRouteToDatabaseAsync([FromBody] OSMLineDTO line)
+        public async Task<ActionResult<Route>> ImportRouteToDatabaseAsync([FromBody] OSMLineDTO line, [FromServices] IRouteImportService routeImportService)
         {
             var userIdClaim = User.GetUserId();
             if (userIdClaim < 0)
             {
                 return Forbid();
             }
-
-            var geojson = line.GeoJson;
-            var coordinates =
-                ((LineString)geojson.Features.Single().Geometry).Coordinates
-                .Select(c => c.Longitude.ToString(CultureInfo.InvariantCulture) + ", " + c.Latitude.ToString(CultureInfo.InvariantCulture))
-                .ToList();
-
-
-            var lineString = new NetTopologySuite.Geometries.LineString(
-                              ((LineString)geojson.Features.Single().Geometry).Coordinates.Select(c => new NetTopologySuite.Geometries.Coordinate(c.Longitude, c.Latitude)).ToArray()
-                           );
-
-
-            var route = new Route
-            {
-                LineString = lineString,
-                Name = line.Name,
-                Share = Guid.NewGuid(),
-                RouteMaps = [],
-                Regions = []
-            };
-            if (string.IsNullOrWhiteSpace(route.Name))
-                route.Name = "Name";
-
-            if (!string.IsNullOrWhiteSpace(line.Description))
-            {
-                route.Description = line.Description;
-            }
-            if (!string.IsNullOrWhiteSpace(line.Colour))
-            {
-                route.OverrideColour = line.Colour;
-            }
-            if (!string.IsNullOrWhiteSpace(line.Operator))
-            {
-                route.OperatingCompany = line.Operator;
-            }
-            if (!string.IsNullOrWhiteSpace(line.Ref))
-            {
-                route.LineNumber = line.Ref;
-            }
-            if (!string.IsNullOrWhiteSpace(line.From))
-            {
-                route.From = line.From;
-            }
-            if (!string.IsNullOrWhiteSpace(line.To))
-            {
-                route.To = line.To;
-            }
-            var maps = await _context.Maps.Where(m => m.UserId == userIdClaim).ToListAsync();
-
-            var defaultMap = maps.Where(m => m.Default == true).FirstOrDefault();
-            if (defaultMap == null)
-            {
-                defaultMap = maps.First();
-            }
-
-            route.RouteMaps.Add(new RouteMap { MapId = defaultMap.MapId });
-            DistanceCalculationHelper.ComputeDistance(route);
-            await _routeRegionsService.AssignRegionsToRouteAsync(route);
-
-            _context.Routes.Add(route);
-            await _context.SaveChangesAsync();
-            return Ok(route);
+            // On the user's default map and without a type, as always: the route editor that
+            // opens next is where the rest is filled in.
+            return Ok(await routeImportService.ImportAsync(userIdClaim, line));
         }
     }
 }

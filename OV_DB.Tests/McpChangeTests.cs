@@ -17,6 +17,7 @@ using OVDB_database.Database;
 using OVDB_database.Enums;
 using OVDB_database.Models;
 using static OV_DB.Tests.McpTestData;
+using Rig = OV_DB.Tests.ChangeRig;
 
 namespace OV_DB.Tests;
 
@@ -26,19 +27,7 @@ namespace OV_DB.Tests;
 /// </summary>
 public class McpChangeTests
 {
-    private sealed record Rig(ChangeTools Tools, OVDBDatabaseContext Context, ManualClock Clock);
-
-    private static async Task<Rig> SetUpAsync()
-    {
-        var context = await SeedAsync();
-        var matcher = await MatcherAsync(context);
-        var timezone = Mock.Of<ITimezoneService>(t => t.CalculateDurationInHours(It.IsAny<DateTime>(), It.IsAny<DateTime>(), It.IsAny<LineString>()) == 0.75);
-        var clock = new ManualClock();
-        var lookups = Lookups(context);
-        var changes = new McpChangeService(context, clock);
-        var addTrip = new AddTripChange(context, new RouteInstanceService(context, timezone), new StationVisitService(context, timezone), matcher, lookups);
-        return new Rig(new ChangeTools(changes, addTrip, lookups), context, clock);
-    }
+    private static Task<Rig> SetUpAsync() => ChangeRig.SetUpAsync();
 
     private static Task<PreparedChange> PrepareAsync(Rig rig, int route = ArnhemOberhausen, string date = "2026-01-10", string start = "10:31", string end = "11:15",
         TripPropertyInput[] properties = null, int[] extraMaps = null, int user = Me) =>
@@ -452,5 +441,233 @@ public class RouteLastMapTests
         Assert.IsType<NotFoundResult>(await Controller(context, Someone).DeleteInstance(1, service));
         Assert.IsType<OkResult>(await Controller(context, Me).DeleteInstance(1, service));
         Assert.False(await context.RouteInstances.AnyAsync(ri => ri.RouteInstanceId == 1));
+    }
+}
+
+/// <summary>The write tools over the seeded data, with OpenStreetMap, the clock and the drawing under the test's control.</summary>
+internal sealed record ChangeRig(ChangeTools Tools, OVDBDatabaseContext Context, ManualClock Clock, FakeOverpass Overpass)
+{
+    private sealed class BlankPicture : OV_DB.Mcp.Rendering.IDiagramRenderer
+    {
+        public OV_DB.Mcp.Rendering.DiagramResult Render(OV_DB.Mcp.Rendering.DiagramRequest request) =>
+            new([0x89, 0x50, 0x4E, 0x47], 800, 400, [], request.Stations.Count);
+    }
+
+    public static async Task<ChangeRig> SetUpAsync()
+    {
+        var context = await SeedAsync();
+        var matcher = await MatcherAsync(context);
+        var timezone = Mock.Of<ITimezoneService>(t => t.CalculateDurationInHours(It.IsAny<DateTime>(), It.IsAny<DateTime>(), It.IsAny<LineString>()) == 0.75);
+        var clock = new ManualClock();
+        var lookups = Lookups(context);
+        var overpass = OsmTestData.Overpass();
+        var reader = new OsmLineReader(OsmTestData.Service(overpass, clock), matcher);
+        var changes = new McpChangeService(context, clock);
+        var addTrip = new AddTripChange(context, new RouteInstanceService(context, timezone), new StationVisitService(context, timezone), matcher, lookups);
+        var importRoute = new ImportRouteChange(context, reader, new RouteImportService(context, Mock.Of<IRouteRegionsService>()), addTrip, lookups);
+        var diagrams = new OV_DB.Mcp.Rendering.DiagramDataService(context, new TripQueryService(context, matcher, new MatcherWarmupQueue()), matcher, new MatcherWarmupQueue(), reader);
+        return new ChangeRig(new ChangeTools(changes, addTrip, importRoute, diagrams, new BlankPicture(), lookups), context, clock, overpass);
+    }
+}
+
+/// <summary>
+/// Importing a route from OpenStreetMap as one change: the route through the app's own importer,
+/// the first trip with it, and an undo that removes both — unless something else has come to
+/// depend on them.
+/// </summary>
+public class McpImportRouteTests
+{
+    private static Task<Rig> SetUpAsync() => ChangeRig.SetUpAsync();
+
+    private static async Task<(PreparedChange Prepared, CallToolResult Raw)> PrepareAsync(Rig rig, string tripDate = null, long relation = OsmTestData.Relation,
+        long? from = OsmTestData.ZutphenStop, long? to = OsmTestData.WinterswijkStop, int type = Train, int[] maps = null, int user = Me)
+    {
+        var raw = await rig.Tools.PrepareImportRoute(As(user), relation, type, from, to, maps,
+            then_add_trip: tripDate == null ? null : new TripInput { Date = tripDate, StartTime = "10:31", EndTime = "11:15" });
+        var text = raw.Content.OfType<TextContentBlock>().Single().Text;
+        return (System.Text.Json.JsonSerializer.Deserialize<PreparedChange>(text, McpSetup.JsonOptions), raw);
+    }
+
+    private static Task<AppliedChange> ApplyAsync(Rig rig, string changeId, string stationVisits = null) =>
+        rig.Tools.ApplyChange(As(Me), null, null, changeId, stationVisits);
+
+    [Fact]
+    public async Task PreparingAnImportSavesNothing_AndComesWithAPicture()
+    {
+        var rig = await SetUpAsync();
+
+        var (prepared, raw) = await PrepareAsync(rig);
+
+        Assert.Equal(6, await rig.Context.Routes.CountAsync());
+        Assert.IsType<ImageContentBlock>(raw.Content[0]);
+        Assert.Contains("Dashed", prepared.Picture);
+        Assert.Equal("import_route", prepared.Kind);
+        Assert.StartsWith("Import the route \"RE 99: Zutphen => Winterswijk\" (", prepared.Summary);
+        Assert.EndsWith("km, 4 stops) from OpenStreetMap.", prepared.Summary);
+        Assert.Equal("Zutphen", prepared.Details["from"]);
+        Assert.Equal("Winterswijk", prepared.Details["to"]);
+        Assert.Equal("RE 99", prepared.Details["line_number"]);
+        Assert.Equal("Arriva", prepared.Details["operator"]);
+        Assert.Equal("Zutphen – Vorden, Station – Lichtenvoorde-Groenlo – Winterswijk", prepared.Details["stops"]);
+        Assert.Equal("Train", prepared.Details["type"]);
+        // No map was chosen: the default one, as the app's importer does.
+        Assert.Equal("Kaart", prepared.Details["on_maps"]);
+        Assert.InRange(double.Parse(prepared.Details["length_km"], System.Globalization.CultureInfo.InvariantCulture), 40, 60);
+        Assert.Contains("openstreetmap.org/relation/4242", prepared.Details["source"]);
+        // The user has ridden between these two stations before, on a route of their own.
+        Assert.Contains(prepared.Warnings, w => w.Contains("already has a route between these ends: \"Zutphen – Winterswijk\" (route 3, line RS 31, 2 trips)"));
+        // Without a trip there is nothing to date a station visit from.
+        Assert.Null(prepared.StationVisits);
+    }
+
+    [Fact]
+    public async Task WithATrip_TheSectionsStopsAreProposed_EndsAsGotOnOff_BetweenAsStopped()
+    {
+        var rig = await SetUpAsync();
+
+        var (early, _) = await PrepareAsync(rig, tripDate: "2020-02-02");
+        var (late, _) = await PrepareAsync(rig, tripDate: "2026-01-10");
+
+        StationProposal Of(PreparedChange change, int station) => change.StationVisits.SingleOrDefault(s => s.StationId == station);
+        // Both ends are marked from later rides: this one would become the first.
+        Assert.Equal(("got_on_off", "earlier_first_date"), (Of(early, Zutphen).Level, Of(early, Zutphen).Effect));
+        Assert.Equal(("got_on_off", "earlier_first_date"), (Of(early, Winterswijk).Level, Of(early, Winterswijk).Effect));
+        // In between, OpenStreetMap says the line calls there; the user has no record of it.
+        Assert.Equal(("stopped", "new"), (Of(early, Lichtenvoorde).Level, Of(early, Lichtenvoorde).Effect));
+        Assert.Equal(3, early.StationVisits.Count);
+        // A ride after the ones already recorded adds nothing at the ends.
+        Assert.Equal(Lichtenvoorde, Assert.Single(late.StationVisits).StationId);
+        Assert.Contains("add a trip on it on 2026-01-10", late.Summary);
+    }
+
+    [Fact]
+    public async Task WhatCannotBeImportedIsRefused_TheUsersOwnDataBeforeAnyLookup()
+    {
+        var rig = await SetUpAsync();
+
+        var type = await Assert.ThrowsAsync<McpException>(() => PrepareAsync(rig, type: 424242));
+        var map = await Assert.ThrowsAsync<McpException>(() => PrepareAsync(rig, maps: [TheirMap]));
+        var date = await Assert.ThrowsAsync<McpException>(() => PrepareAsync(rig, tripDate: "soon"));
+        Assert.Empty(rig.Overpass.Queries);
+        var stop = await Assert.ThrowsAsync<McpException>(() => PrepareAsync(rig, to: 999));
+        var trackless = await Assert.ThrowsAsync<McpException>(() => PrepareAsync(rig, relation: OsmTestData.TracklessRelation));
+        var missing = await Assert.ThrowsAsync<McpException>(() => PrepareAsync(rig, relation: 7, from: null, to: null));
+
+        Assert.Contains("not one of the user's", type.Message);
+        Assert.Contains("Not maps of this user", map.Message);
+        Assert.Contains("YYYY-MM-DD", date.Message);
+        Assert.Contains("999 is not a stop of this line", stop.Message);
+        // OpenStreetMap is the only source of a route's track: no straight lines between stops.
+        Assert.Contains("has no track", trackless.Message);
+        Assert.Contains("no relation 7", missing.Message);
+        Assert.Empty(rig.Context.McpChanges);
+        Assert.Equal(6, await rig.Context.Routes.CountAsync());
+    }
+
+    [Fact]
+    public async Task ApplyingCreatesTheRouteAsTheImporterWould_WithItsTripAndTheChosenVisits()
+    {
+        var rig = await SetUpAsync();
+        var (prepared, _) = await PrepareAsync(rig, tripDate: "2020-02-02", maps: [TramMap]);
+
+        var applied = await ApplyAsync(rig, prepared.ChangeId, stationVisits: "all");
+
+        var route = await rig.Context.Routes.Include(r => r.RouteMaps).AsNoTracking().SingleAsync(r => r.RouteId == applied.RouteId);
+        Assert.Equal("RE 99: Zutphen => Winterswijk", route.Name);
+        Assert.Equal(("Zutphen", "Winterswijk", "RE 99", "Arriva"), (route.From, route.To, route.LineNumber, route.OperatingCompany));
+        Assert.Equal(Train, route.RouteTypeId);
+        Assert.Equal("#00a0e0", route.OverrideColour);
+        Assert.Equal(TramMap, Assert.Single(route.RouteMaps).MapId);
+        Assert.InRange(route.CalculatedDistance, 40, 60);
+        Assert.Equal(6.194, route.LineString.Coordinates[0].X, 6);
+        Assert.Equal(6.716, route.LineString.Coordinates[^1].X, 6);
+
+        var trip = await rig.Context.RouteInstances.AsNoTracking().SingleAsync(ri => ri.RouteInstanceId == applied.TripId);
+        Assert.Equal(route.RouteId, trip.RouteId);
+        Assert.Equal(new DateTime(2020, 2, 2, 10, 31, 0), trip.StartTime);
+        Assert.Equal($"https://ovdb.example/admin/routes/{route.RouteId}", applied.Link);
+        Assert.StartsWith("Imported the route", applied.Message);
+        Assert.EndsWith("and added a trip on it on 2020-02-02.", applied.Message);
+        Assert.Equal(3, applied.StationsMarked.Count);
+        // Between the ends the train stopped; nothing says the user got on or off there.
+        var between = await rig.Context.StationVisits.AsNoTracking().SingleAsync(v => v.UserId == Me && v.StationId == Lichtenvoorde);
+        Assert.Equal(new DateTime(2020, 2, 2), between.FirstStoppedDate);
+        Assert.Null(between.FirstEntryExitDate);
+        Assert.Equal(StationVisitSource.Assistant, between.Source);
+        var end = await rig.Context.StationVisits.AsNoTracking().SingleAsync(v => v.UserId == Me && v.StationId == Zutphen);
+        Assert.Equal(new DateTime(2020, 2, 2), end.FirstEntryExitDate);
+        Assert.Equal(applied.TripId, end.FirstEntryExitRouteInstanceId);
+    }
+
+    [Fact]
+    public async Task UndoRemovesTheTripAndTheRoute_AndPutsTheVisitsBack()
+    {
+        var rig = await SetUpAsync();
+        var (prepared, _) = await PrepareAsync(rig, tripDate: "2020-02-02");
+        var applied = await ApplyAsync(rig, prepared.ChangeId, stationVisits: "all");
+
+        var undone = await rig.Tools.UndoChange(As(Me), prepared.ChangeId);
+
+        Assert.Contains($"Trip {applied.TripId} and route {applied.RouteId} were deleted. 3 station visits put back", undone.Message);
+        Assert.Equal(6, await rig.Context.Routes.CountAsync());
+        Assert.Equal(9, await rig.Context.RouteInstances.CountAsync());
+        Assert.False(await rig.Context.StationVisits.AnyAsync(v => v.UserId == Me && v.StationId == Lichtenvoorde));
+        var zutphen = await rig.Context.StationVisits.AsNoTracking().SingleAsync(v => v.UserId == Me && v.StationId == Zutphen);
+        Assert.Equal(new DateTime(2025, 5, 3), zutphen.FirstEntryExitDate);
+        Assert.Equal(3, zutphen.FirstEntryExitRouteInstanceId);
+    }
+
+    [Fact]
+    public async Task UndoRefusesOnceTheRouteIsInUse_OrWasEdited()
+    {
+        var rig = await SetUpAsync();
+        var (used, _) = await PrepareAsync(rig);
+        var usedRoute = await ApplyAsync(rig, used.ChangeId);
+        rig.Context.RouteInstances.Add(new RouteInstance { RouteId = usedRoute.RouteId.Value, Date = new DateTime(2026, 3, 3) });
+        var (edited, _) = await PrepareAsync(rig, from: OsmTestData.DierenStop, to: OsmTestData.ZutphenStop);
+        var editedRoute = await ApplyAsync(rig, edited.ChangeId);
+        (await rig.Context.Routes.SingleAsync(r => r.RouteId == editedRoute.RouteId)).Name = "My own name for it";
+        await rig.Context.SaveChangesAsync();
+
+        var inUse = await Assert.ThrowsAsync<McpException>(() => rig.Tools.UndoChange(As(Me), used.ChangeId));
+        var changed = await Assert.ThrowsAsync<McpException>(() => rig.Tools.UndoChange(As(Me), edited.ChangeId));
+
+        Assert.Contains("has 1 other trip on it by now", inUse.Message);
+        Assert.Contains("was edited after it was imported", changed.Message);
+        Assert.Equal(8, await rig.Context.Routes.CountAsync());
+    }
+
+    [Fact]
+    public async Task ThePictureDoesNotWaitForTheStationIndex()
+    {
+        var rig = await SetUpAsync();
+        var (first, _) = await PrepareAsync(rig, from: null, to: null);
+        // A new route: the index of routes by station is out of date until it is rebuilt.
+        await ApplyAsync(rig, first.ChangeId);
+        var started = System.Diagnostics.Stopwatch.StartNew();
+
+        var (second, raw) = await PrepareAsync(rig);
+
+        Assert.True(started.Elapsed < TimeSpan.FromSeconds(5), "The preview waited for the index.");
+        Assert.IsType<ImageContentBlock>(raw.Content[0]);
+        Assert.Contains("rebuilding its station index", second.Picture);
+    }
+
+    [Fact]
+    public async Task ARouteAloneIsImportedAndUndoneToo()
+    {
+        var rig = await SetUpAsync();
+        var (prepared, _) = await PrepareAsync(rig, from: null, to: null);
+
+        var applied = await ApplyAsync(rig, prepared.ChangeId);
+        var route = await rig.Context.Routes.AsNoTracking().SingleAsync(r => r.RouteId == applied.RouteId);
+        var undone = await rig.Tools.UndoChange(As(Me), prepared.ChangeId);
+
+        // The whole line, under the name its tags give it.
+        Assert.Equal("RE 99: Dieren => Hengelo", route.Name);
+        Assert.Equal(OsmTestData.TrackPoints, route.LineString.NumPoints);
+        Assert.Null(applied.TripId);
+        Assert.Equal($"Route {applied.RouteId} was deleted.", undone.Message);
+        Assert.Equal(6, await rig.Context.Routes.CountAsync());
     }
 }

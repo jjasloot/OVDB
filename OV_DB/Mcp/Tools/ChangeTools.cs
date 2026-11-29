@@ -5,6 +5,7 @@ using ModelContextProtocol;
 using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
 using OV_DB.Mcp.Changes;
+using OV_DB.Mcp.Rendering;
 using OVDB_database.Models;
 using System;
 using System.Collections.Generic;
@@ -25,8 +26,12 @@ namespace OV_DB.Mcp.Tools;
 /// does not see the first three at all.
 /// </summary>
 [McpServerToolType]
-public class ChangeTools(McpChangeService changes, AddTripChange addTrip, McpLookups lookups)
+public class ChangeTools(
+    McpChangeService changes, AddTripChange addTrip, ImportRouteChange importRoute,
+    DiagramDataService diagrams, IDiagramRenderer renderer, McpLookups lookups)
 {
+    private readonly IChangeKind[] _kinds = [addTrip, importRoute];
+
     private const string AfterPrepare =
         "Nothing has been saved. Show the user the summary, the details and every warning, and ask whether to go ahead. " +
         "If station_visits lists stations, ask separately which of them to mark visited — never mark one unasked. " +
@@ -56,8 +61,12 @@ public class ChangeTools(McpChangeService changes, AddTripChange addTrip, McpLoo
         var userId = lookups.Begin(user);
         var (request, preview) = await addTrip.PrepareAsync(
             userId, route_id, date, start_time, end_time, scheduled_start_time, scheduled_end_time, properties, extra_maps, changes.Now.Date, cancellationToken);
-        var change = await changes.StoreAsync(userId, TokenId(user), AddTripChange.Kind, request, preview, cancellationToken);
-        return new PreparedChange
+        var change = await changes.StoreAsync(userId, TokenId(user), AddTripChange.KindName, request, preview, cancellationToken);
+        return Prepared(change, preview);
+    }
+
+    private static PreparedChange Prepared(McpChange change, ChangePreview preview) =>
+        new()
         {
             ChangeId = change.Id.ToString(),
             Kind = change.Kind,
@@ -69,6 +78,51 @@ public class ChangeTools(McpChangeService changes, AddTripChange addTrip, McpLoo
             ExpiresAtUtc = McpChangeService.Utc(change.ExpiresAt),
             Next = AfterPrepare
         };
+
+    [McpServerTool(Name = "prepare_import_route", Title = "Prepare importing a route", ReadOnly = true, Idempotent = false, OpenWorld = true)]
+    [Authorize(Policy = McpTokenAuthenticationHandler.WritePolicy)]
+    [Description(
+        "First step of adding a line the user has not got yet: a new route from an OpenStreetMap relation (from " +
+        "osm_find_lines), usually the section between two of its stops (osm_stop_id from osm_line_stops) — the part the user " +
+        "rode. Saves NOTHING: it returns a change_id with a summary, details, warnings (the user may already have this " +
+        "route: then add the trip there with prepare_add_trip instead) and a picture of the section over the user's own " +
+        "routes. Look at the picture: a wrong relation, the other branch or the wrong end shows there. With then_add_trip " +
+        "the first ride is added in the same change, and station_visits proposes the stops of the section: its two ends as " +
+        "got on/off, the ones between as stopped. Show all of it to the user and ask; only when they agree call apply_change. " +
+        "The track comes from OpenStreetMap only: where it has none, there is nothing to import.")]
+    public async Task<CallToolResult> PrepareImportRoute(
+        ClaimsPrincipal? user,
+        [Description("The relation's id, from osm_find_lines.")] long osm_relation_id,
+        [Description("The type of the new route: an id of one of the user's route types, from get_profile.")] int route_type_id,
+        [Description("Where the user got on: an osm_stop_id from osm_line_stops. Leave out (with to_stop) for the whole line.")] long? from_stop = null,
+        [Description("Where the user got off: an osm_stop_id from osm_line_stops.")] long? to_stop = null,
+        [Description("Maps of the user's to put the route on (ids from get_profile). Default: their default map.")] int[]? maps = null,
+        [Description("Import the line as OpenStreetMap had it on this day, YYYY-MM-DD — for a line that has changed or closed since. Slower.")] string? osm_date = null,
+        [Description("The ride itself, added to the new route in the same change: date (YYYY-MM-DD) and optionally start_time, end_time, scheduled_start_time, scheduled_end_time (HH:mm, station clock) and properties.")] TripInput? then_add_trip = null,
+        CancellationToken cancellationToken = default)
+    {
+        var userId = lookups.Begin(user);
+        var (request, preview) = await importRoute.PrepareAsync(
+            userId, osm_relation_id, from_stop, to_stop, route_type_id, maps, osm_date, then_add_trip, changes.Now.Date, cancellationToken);
+        var change = await changes.StoreAsync(userId, TokenId(user), ImportRouteChange.KindName, request, preview, cancellationToken);
+        var prepared = Prepared(change, preview);
+
+        // The picture is the check a list of names cannot give. Without it the change still stands.
+        var content = new List<ContentBlock>();
+        try
+        {
+            // Not worth waiting for an index: the section itself is what has to be looked at.
+            var drawn = await diagrams.ForLineAsync(userId, osm_relation_id, from_stop, to_stop, osm_date, cancellationToken, waitForIndex: false);
+            content.Add(ImageContentBlock.FromBytes(renderer.Render(drawn.Request).Png, "image/png"));
+            prepared.Picture = "Dashed: the section to import, as mapped in OpenStreetMap. " +
+                (drawn.Notes.FirstOrDefault(note => note.Contains("rebuilding", StringComparison.Ordinal)) ?? "Solid grey: routes the user already has.");
+        }
+        catch (Exception exception) when (exception is McpException or ArgumentException)
+        {
+            prepared.Picture = "No picture could be drawn" + (exception is McpException ? $" ({exception.Message})" : "") + ". render_map with subject 'line' draws the same section.";
+        }
+        content.Add(new TextContentBlock { Text = JsonSerializer.Serialize(prepared, McpSetup.JsonOptions) });
+        return new CallToolResult { Content = content };
     }
 
     [McpServerTool(Name = "apply_change", Title = "Apply a prepared change", ReadOnly = false, Destructive = true, Idempotent = false, OpenWorld = false)]
@@ -90,8 +144,8 @@ public class ChangeTools(McpChangeService changes, AddTripChange addTrip, McpLoo
         var userId = lookups.Begin(user);
         var change = await changes.FindAsync(userId, change_id, cancellationToken);
         RefuseUnlessPrepared(change);
-        var request = Request(change);
-        var mark = WhichStations(request, station_visits, station_ids);
+        var kind = KindOf(change);
+        var mark = WhichStations(kind.ProposedStations(change.Request), station_visits, station_ids);
         var preview = McpChangeService.PreviewOf(change);
 
         // The model was told to ask first, but a tool call proves nothing about what the user saw.
@@ -115,18 +169,18 @@ public class ChangeTools(McpChangeService changes, AddTripChange addTrip, McpLoo
             };
         }
 
-        AddTripResult result;
+        AppliedChange output;
         try
         {
-            result = await changes.InTransactionAsync(async () =>
+            output = await changes.InTransactionAsync(async () =>
             {
                 // Read again inside the transaction: the first read was only to ask the question.
                 var current = await changes.FindAsync(userId, change_id, cancellationToken);
                 RefuseUnlessPrepared(current);
-                var applied = await addTrip.ApplyAsync(userId, request, mark, cancellationToken);
+                var (resultJson, applied) = await kind.ApplyAsync(userId, current.Request, mark, cancellationToken);
                 current.Status = McpChangeStatus.Applied;
                 current.AppliedAt = changes.Now;
-                current.Result = JsonSerializer.Serialize(applied);
+                current.Result = resultJson;
                 await changes.SaveAsync(cancellationToken);
                 change = current;
                 return applied;
@@ -137,25 +191,27 @@ public class ChangeTools(McpChangeService changes, AddTripChange addTrip, McpLoo
             throw new McpException("This change was being applied by another call at the same moment. It was saved once; list_changes shows it.");
         }
 
-        return new AppliedChange
-        {
-            ChangeId = change.Id.ToString(),
-            Status = "applied",
-            Message = preview.Summary.Replace("Add a trip", "Added a trip", StringComparison.Ordinal),
-            TripId = result.TripId,
-            Link = lookups.RouteTripsLink(request.RouteId),
-            StationsMarked = result.Visits.Count > 0 ? result.Visits.Select(v => v.StationName).ToList() : null,
-            Confirmation = confirmation == Confirmation.Confirmed ? "confirmed by the user in the client" : "not asked by the server: this client cannot be asked",
-            UndoUntilUtc = McpChangeService.Utc(changes.UndoUntil(change))
-        };
+        output.ChangeId = change.Id.ToString();
+        output.Status = "applied";
+        output.Message = Done(preview.Summary);
+        output.Confirmation = confirmation == Confirmation.Confirmed ? "confirmed by the user in the client" : "not asked by the server: this client cannot be asked";
+        output.UndoUntilUtc = McpChangeService.Utc(changes.UndoUntil(change));
+        return output;
     }
+
+    /// <summary>The preview's summary in the past tense: what was asked is what was done.</summary>
+    private static string Done(string summary) =>
+        summary.StartsWith("Add ", StringComparison.Ordinal) ? "Added " + summary[4..]
+        : summary.StartsWith("Import ", StringComparison.Ordinal) ? "Imported " + summary[7..].Replace(", and add a trip", ", and added a trip", StringComparison.Ordinal)
+        : "Done: " + summary;
 
     [McpServerTool(Name = "undo_change", Title = "Undo an applied change", ReadOnly = false, Destructive = true, Idempotent = false, OpenWorld = false)]
     [Authorize(Policy = McpTokenAuthenticationHandler.WritePolicy)]
     [Description(
-        "Takes back a change that apply_change saved, within 7 days: for an added trip, the trip is deleted and every " +
-        "station visit it marked is put back as it was. It refuses, and says why, when the trip or one of those visits was " +
-        "edited in the app since — then the user has to sort it out in the app. Only on the user's request.")]
+        "Takes back a change that apply_change saved, within 7 days: an added trip is deleted, an imported route too, and " +
+        "every station visit the change marked is put back as it was. It refuses, and says why, when what it would remove " +
+        "was edited in the app since, or when an imported route has other trips by now — then the user has to sort it out " +
+        "in the app. Only on the user's request.")]
     public async Task<UndoneChange> UndoChange(
         ClaimsPrincipal? user,
         [Description("The change_id of an applied change (from apply_change or list_changes).")] string change_id,
@@ -164,24 +220,25 @@ public class ChangeTools(McpChangeService changes, AddTripChange addTrip, McpLoo
         var userId = lookups.Begin(user);
         var change = await changes.FindAsync(userId, change_id, cancellationToken);
         RefuseUnlessUndoable(change);
-        var result = JsonSerializer.Deserialize<AddTripResult>(change.Result ?? "") ?? throw new McpException("This change has no record of what it did; it cannot be undone.");
+        var kind = KindOf(change);
 
-        if (await addTrip.UndoRefusalAsync(userId, result, cancellationToken) is { } refusal)
+        if (await kind.UndoRefusalAsync(userId, change.Result ?? "", cancellationToken) is { } refusal)
         {
             throw new McpException("Not undone. " + refusal);
         }
 
+        string message;
         try
         {
-            await changes.InTransactionAsync(async () =>
+            message = await changes.InTransactionAsync(async () =>
             {
                 var current = await changes.FindAsync(userId, change_id, cancellationToken);
                 RefuseUnlessUndoable(current);
-                await addTrip.UndoAsync(userId, result, cancellationToken);
+                var undone = await kind.UndoAsync(userId, current.Result ?? "", cancellationToken);
                 current.Status = McpChangeStatus.Undone;
                 current.UndoneAt = changes.Now;
                 await changes.SaveAsync(cancellationToken);
-                return true;
+                return undone;
             }, cancellationToken);
         }
         catch (DbUpdateConcurrencyException)
@@ -189,13 +246,7 @@ public class ChangeTools(McpChangeService changes, AddTripChange addTrip, McpLoo
             throw new McpException("This change was being undone by another call at the same moment; list_changes shows where it stands.");
         }
 
-        var restored = result.Visits.Count == 0 ? "" : $" {result.Visits.Count} station visit{(result.Visits.Count == 1 ? "" : "s")} put back as before.";
-        return new UndoneChange
-        {
-            ChangeId = change.Id.ToString(),
-            Status = "undone",
-            Message = $"Trip {result.TripId} was deleted.{restored}"
-        };
+        return new UndoneChange { ChangeId = change.Id.ToString(), Status = "undone", Message = message };
     }
 
     [McpServerTool(Name = "list_changes", Title = "Changes made through this server", ReadOnly = true, Idempotent = true, OpenWorld = false)]
@@ -259,35 +310,30 @@ public class ChangeTools(McpChangeService changes, AddTripChange addTrip, McpLoo
         {
             throw new McpException($"This change was applied more than {McpChangeService.UndoWindow.Days} days ago; undo is no longer offered. The user can still remove the trip in the app.");
         }
-        if (change.Kind != AddTripChange.Kind)
-        {
-            throw new McpException($"A change of kind '{change.Kind}' cannot be undone.");
-        }
     }
 
-    private static AddTripRequest Request(McpChange change) =>
-        change.Kind == AddTripChange.Kind && JsonSerializer.Deserialize<AddTripRequest>(change.Request) is { } request
-            ? request
-            : throw new McpException($"A change of kind '{change.Kind}' cannot be applied by this server.");
+    private IChangeKind KindOf(McpChange change) =>
+        _kinds.FirstOrDefault(kind => kind.Kind == change.Kind)
+        ?? throw new McpException($"This server does not know changes of kind '{change.Kind}'.");
 
     /// <summary>The stations to mark: none unless asked, and never one the preview did not propose.</summary>
-    private static List<int> WhichStations(AddTripRequest request, string? stationVisits, int[]? stationIds)
+    private static List<int> WhichStations(IReadOnlyList<int> proposed, string? stationVisits, int[]? stationIds)
     {
         if (stationIds is { Length: > 0 })
         {
-            var notProposed = stationIds.Except(request.ProposedStations).ToList();
+            var notProposed = stationIds.Except(proposed).ToList();
             if (notProposed.Count > 0)
             {
                 throw new McpException(
                     $"Not among the stations this change proposed: {string.Join(", ", notProposed)}. " +
-                    (request.ProposedStations.Count == 0 ? "It proposed none." : $"It proposed: {string.Join(", ", request.ProposedStations)}."));
+                    (proposed.Count == 0 ? "It proposed none." : $"It proposed: {string.Join(", ", proposed)}."));
             }
             return stationIds.Distinct().ToList();
         }
         return (stationVisits?.Trim().ToLowerInvariant()) switch
         {
             null or "" or "none" => [],
-            "all" => request.ProposedStations.ToList(),
+            "all" => proposed.ToList(),
             _ => throw new McpException("station_visits must be 'none' or 'all'; for a selection pass station_ids.")
         };
     }
@@ -364,6 +410,8 @@ public sealed class PreparedChange
     public List<StationProposal>? StationVisits { get; set; }
     public string Undo { get; set; } = "";
     public string ExpiresAtUtc { get; set; } = "";
+    /// <summary>What the image that came with this result shows, or why there is none.</summary>
+    public string? Picture { get; set; }
     /// <summary>What to do with this result.</summary>
     public string Next { get; set; } = "";
 }
@@ -374,6 +422,8 @@ public sealed class AppliedChange
     /// <summary><c>applied</c>, or <c>not_applied</c> when the user said no.</summary>
     public string Status { get; set; } = "";
     public string Message { get; set; } = "";
+    /// <summary>The route that was created, for an import.</summary>
+    public int? RouteId { get; set; }
     public int? TripId { get; set; }
     public string? Link { get; set; }
     public List<string>? StationsMarked { get; set; }

@@ -297,7 +297,12 @@ public class DiagramDataService(OVDBDatabaseContext dbContext, TripQueryService 
     /// <summary>The planned line's colour when OpenStreetMap gives none: unlike any route type's usual one.</summary>
     private const string PlannedColour = "#8E24AA";
 
-    public async Task<DiagramSubject> ForLineAsync(int userId, long? relationId, long? fromStop, long? toStop, string? date, CancellationToken cancellationToken)
+    /// <param name="waitForIndex">
+    /// Whether to wait for the station-to-route index when it is being rebuilt (after a restart or a
+    /// new route). Without it the picture comes at once, lacking what only that index knows: the
+    /// user's own routes, and which unmarked stations one of them reaches.
+    /// </param>
+    public async Task<DiagramSubject> ForLineAsync(int userId, long? relationId, long? fromStop, long? toStop, string? date, CancellationToken cancellationToken, bool waitForIndex = true)
     {
         if (relationId == null)
         {
@@ -317,7 +322,14 @@ public class DiagramDataService(OVDBDatabaseContext dbContext, TripQueryService 
         // those routes underneath, so the plan is seen against what is already theirs.
         var reached = new Dictionary<int, int>();
         var routeIds = new HashSet<int>();
-        if (stationIds.Count > 0)
+        var indexReady = true;
+        if (stationIds.Count > 0 && !waitForIndex && !await matcher.IsRouteIndexWarmAsync(cancellationToken))
+        {
+            // Ask for it to be built, so the next picture has it, and draw this one without.
+            warmupQueue.TryEnqueue(userId);
+            indexReady = false;
+        }
+        if (stationIds.Count > 0 && indexReady)
         {
             await StationEvidence.EnsureIndexAsync(matcher, warmupQueue, userId, cancellationToken);
             foreach (var stationId in stationIds)
@@ -396,6 +408,10 @@ public class DiagramDataService(OVDBDatabaseContext dbContext, TripQueryService 
         }
         AddStationLegend(legend, stations);
 
+        if (!indexReady)
+        {
+            notes.Add("The user's own routes are missing from this picture: OVDB is rebuilding its station index (it does after a restart or a new route). render_map with subject 'line' draws them in a minute.");
+        }
         notes.Add("Dashed is the line as mapped in OpenStreetMap, not a ride. A station drawn as 'a route of theirs reaches it' has no visit record: whether a train stopped there is not known.");
         notes.Add("Line and stops: OpenStreetMap (© OpenStreetMap contributors, ODbL).");
         return new DiagramSubject(new DiagramRequest(lines, stations, legend), drawnRoutes, 0, notes);

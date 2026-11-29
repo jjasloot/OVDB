@@ -31,7 +31,7 @@ public class McpEndToEndTests
          "osm_find_lines", "osm_line_stops", "line_history", "list_changes"];
 
     /// <summary>What a token with write access sees on top of that.</summary>
-    private static readonly string[] WriteTools = ["prepare_add_trip", "apply_change", "undo_change"];
+    private static readonly string[] WriteTools = ["prepare_add_trip", "prepare_import_route", "apply_change", "undo_change"];
 
     private static async Task<IHost> StartAsync(bool enabled = true)
     {
@@ -56,6 +56,9 @@ public class McpEndToEndTests
                         (_, _) => new Microsoft.Extensions.Caching.Memory.MemoryCache(new Microsoft.Extensions.Caching.Memory.MemoryCacheOptions { SizeLimit = 100_000 }));
                     services.AddSingleton<IOsmLineService, OsmLineService>();
                     services.AddScoped<IRouteInstanceService, RouteInstanceService>();
+                    services.AddScoped<IRouteImportService, RouteImportService>();
+                    services.AddSingleton(Moq.Mock.Of<IRouteRegionsService>());
+                    services.AddSingleton<IFontLoader, FontLoader>();
                     services.AddScoped<IStationVisitService, StationVisitService>();
                     services.AddSingleton(Moq.Mock.Of<ITimezoneService>());
                     // As in Startup: the app's JWT scheme is the default, the MCP scheme sits beside it.
@@ -249,6 +252,41 @@ public class McpEndToEndTests
         Assert.Equal(9, context.RouteInstances.Count());
         // The token that made the change is on the record.
         Assert.NotNull(context.McpChanges.Single().TokenId);
+    }
+
+    [Fact]
+    public async Task ARouteIsImportedWithItsFirstTripOverTheWire_AndThePreviewIsAPicture()
+    {
+        using var host = await StartAsync();
+        await using var client = await ConnectAsync(host, await TokenAsync(host, canWrite: true));
+        // In the app a background service builds the matcher's route index; this host has none.
+        using (var warmUp = host.Services.CreateScope())
+        {
+            await warmUp.ServiceProvider.GetRequiredService<IStationTripMatcher>().WarmRouteIndexAsync();
+        }
+
+        var prepared = await client.CallToolAsync("prepare_import_route", new Dictionary<string, object>
+        {
+            ["osm_relation_id"] = OsmTestData.Relation, ["route_type_id"] = McpTestData.Train,
+            ["from_stop"] = OsmTestData.ZutphenStop, ["to_stop"] = OsmTestData.WinterswijkStop,
+            ["then_add_trip"] = new Dictionary<string, object> { ["date"] = "2020-02-02", ["start_time"] = "10:31", ["end_time"] = "11:15" }
+        });
+        var changeId = System.Text.Json.JsonDocument.Parse(Text(prepared)).RootElement.GetProperty("change_id").GetString();
+        var applied = await client.CallToolAsync("apply_change", new Dictionary<string, object> { ["change_id"] = changeId, ["station_visits"] = "all" });
+
+        Assert.NotEqual(true, prepared.IsError);
+        // Drawn by the real renderer: a PNG, ahead of the text.
+        var picture = Assert.IsType<ImageContentBlock>(prepared.Content[0]);
+        Assert.Equal("image/png", picture.MimeType);
+        Assert.Contains("\"kind\":\"import_route\"", Text(prepared));
+        Assert.Contains("\"level\":\"stopped\"", Text(prepared));
+        Assert.NotEqual(true, applied.IsError);
+        Assert.Contains("\"route_id\":", Text(applied));
+        Assert.Contains("Lichtenvoorde-Groenlo", Text(applied));
+        using var scope = host.Services.CreateScope();
+        var context = scope.ServiceProvider.GetRequiredService<OVDBDatabaseContext>();
+        Assert.Equal(7, context.Routes.Count());
+        Assert.Equal(10, context.RouteInstances.Count());
     }
 
     [Theory]

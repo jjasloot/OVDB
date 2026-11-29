@@ -33,6 +33,8 @@ internal sealed class ManualClock : TimeProvider
 internal static class OsmTestData
 {
     public const long Relation = 4242;
+    /// <summary>The same line as mapped without its track: stops only.</summary>
+    public const long TracklessRelation = 4243;
 
     public const long DierenStop = 101;        // visited: a train stopped there
     public const long ZutphenStop = 102;       // got on or off
@@ -62,6 +64,7 @@ internal static class OsmTestData
     public static FakeOverpass Overpass(params (long Id, string Ref, string Route, string From, string To)[] found) => new()
     {
         Answer = query => query.Contains($"relation({Relation})") ? RelationJson()
+            : query.Contains($"relation({TracklessRelation})") ? RelationJson(track: false)
             : query.Contains("relation(") && !query.Contains("relation(b") ? """{"elements":[]}"""
             : SearchJson(found)
     };
@@ -93,7 +96,7 @@ internal static class OsmTestData
     /// one of them, the track as one way per leg (every other one drawn backwards, as mappers do),
     /// and the towns the stops lie in.
     /// </summary>
-    public static string RelationJson()
+    public static string RelationJson(bool track = true)
     {
         var elements = new List<object>();
         var members = new List<object>();
@@ -112,7 +115,7 @@ internal static class OsmTestData
             }
         }
 
-        for (var leg = 0; leg + 1 < Stops.Length; leg++)
+        for (var leg = 0; track && leg + 1 < Stops.Length; leg++)
         {
             var (from, to) = (Stops[leg], Stops[leg + 1]);
             var nodes = new List<long>();
@@ -137,7 +140,7 @@ internal static class OsmTestData
         elements.Add(new
         {
             type = "relation",
-            id = Relation,
+            id = track ? Relation : TracklessRelation,
             members,
             tags = new Dictionary<string, string>
             {

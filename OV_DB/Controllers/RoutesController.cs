@@ -807,26 +807,18 @@ namespace OV_DB.Controllers
 
         // DELETE: api/RoutesAPI/5
         [HttpDelete("{id}")]
-        public async Task<ActionResult<Route>> DeleteRoute(int id)
+        public async Task<ActionResult<Route>> DeleteRoute(int id, [FromServices] IRouteImportService routeImportService)
         {
             var userIdClaim = User.GetUserId();
             if (userIdClaim < 0)
             {
                 return Forbid();
             }
-            var route = await _context.Routes
-                .Where(r => r.RouteMaps.Any(rm => rm.Map.UserId == userIdClaim))
-                .SingleOrDefaultAsync(r => r.RouteId == id);
+            var route = await routeImportService.DeleteAsync(userIdClaim, id);
             if (route == null)
             {
                 return NotFound();
             }
-            var routeMaps = await _context.RoutesMaps.Where(rm => rm.RouteId == id).ToListAsync();
-            _context.RoutesMaps.RemoveRange(routeMaps);
-
-            _context.Routes.Remove(route);
-            await _context.SaveChangesAsync();
-
             return route;
         }
 

@@ -1,6 +1,7 @@
 #nullable enable
 using Microsoft.EntityFrameworkCore;
 using ModelContextProtocol;
+using OV_DB.Mcp.Tools;
 using OV_DB.Models;
 using OV_DB.Services;
 using OVDB_database.Database;
@@ -118,9 +119,14 @@ public class AddTripChange(
     IRouteInstanceService routeInstances,
     IStationVisitService stationVisits,
     IStationTripMatcher matcher,
-    McpLookups lookups)
+    McpLookups lookups) : IChangeKind
 {
-    public const string Kind = "add_trip";
+    public const string KindName = "add_trip";
+    public string Kind => KindName;
+
+    public const string UndoNote =
+        "Can be undone for 7 days: the trip is deleted and any station visit it marked is put back as it was. " +
+        "Undo refuses once the trip or one of those visits has been edited in the app.";
 
     // ---- prepare ---------------------------------------------------------------------------------
 
@@ -135,56 +141,10 @@ public class AddTripChange(
             .SingleOrDefaultAsync(cancellationToken)
             ?? throw new McpException($"Route {routeId} is not one of the user's routes. Use resolve with kind 'route' to find it; a line they have never ridden has to be imported in the app first.");
 
-        var day = TripQueryService.ParseDay(date, "date")
-            ?? throw new McpException("A trip needs a date (YYYY-MM-DD): the day it was ridden.");
-        var start = ParseTime(startTime, day, "start_time");
-        var end = ParseTime(endTime, day, "end_time");
-        var scheduledStart = ParseTime(scheduledStartTime, day, "scheduled_start_time");
-        var scheduledEnd = ParseTime(scheduledEndTime, day, "scheduled_end_time");
-
         var warnings = new List<string>();
-        // A bare clock time is on the trip's own day; an arrival "before" the departure is the next morning.
-        if (start.HasValue && end.HasValue && end < start && IsClockOnly(endTime))
-        {
-            end = end.Value.AddDays(1);
-            warnings.Add($"The arrival ({end:HH:mm}) is before the departure, so it is taken as the next day ({McpLookups.Day(end.Value)}).");
-        }
-        if (scheduledStart.HasValue && scheduledEnd.HasValue && scheduledEnd < scheduledStart && IsClockOnly(scheduledEndTime))
-        {
-            scheduledEnd = scheduledEnd.Value.AddDays(1);
-        }
-        if (start.HasValue && end.HasValue && end < start)
-        {
-            throw new McpException($"end_time ({McpLookups.LocalTime(end)}) is before start_time ({McpLookups.LocalTime(start)}).");
-        }
-        if (start.HasValue && end.HasValue && end - start > TimeSpan.FromHours(48))
-        {
-            throw new McpException("The trip would last more than two days: check the times.");
-        }
-        if (start.HasValue && Math.Abs((start.Value.Date - day).TotalDays) > 1)
-        {
-            warnings.Add($"start_time is on {McpLookups.Day(start.Value)}, the trip's date is {McpLookups.Day(day)}.");
-        }
-        if (day > today.AddDays(1))
-        {
-            warnings.Add($"{McpLookups.Day(day)} is in the future. OVDB records rides that happened.");
-        }
-        if (day.Year < 1900)
-        {
-            throw new McpException($"{McpLookups.Day(day)} is not a plausible date for a trip.");
-        }
+        var (day, start, end, scheduledStart, scheduledEnd) = ParseWhen(date, startTime, endTime, scheduledStartTime, scheduledEndTime, today, warnings);
 
-        var cleanProperties = (properties ?? [])
-            .Select(p => new TripPropertyInput { Key = (p.Key ?? "").Trim(), Value = string.IsNullOrWhiteSpace(p.Value) ? null : p.Value.Trim(), Bool = p.Bool })
-            .ToList();
-        if (cleanProperties.Any(p => p.Key.Length == 0))
-        {
-            throw new McpException("Every property needs a key. resolve with kind 'property' lists the keys the user already uses.");
-        }
-        if (cleanProperties.Any(p => p.Value == null && p.Bool == null))
-        {
-            throw new McpException("Every property needs a value (text) or a bool (yes/no).");
-        }
+        var cleanProperties = CleanProperties(properties);
 
         var requestedMaps = (extraMaps ?? []).Distinct().ToList();
         var ownMaps = await dbContext.Maps.AsNoTracking()
@@ -247,10 +207,69 @@ public class AddTripChange(
             Diff = diff,
             Warnings = warnings.Count > 0 ? warnings : null,
             StationVisits = proposals.Count > 0 ? proposals : null,
-            Undo = "Can be undone for 7 days: the trip is deleted and any station visit it marked is put back as it was. " +
-                   "Undo refuses once the trip or one of those visits has been edited in the app."
+            Undo = UndoNote
         };
         return (request, preview);
+    }
+
+    /// <summary>The day and the clock times of a ride, as typed: checked, and with what is odd about them added to the warnings.</summary>
+    public static (DateTime Day, DateTime? Start, DateTime? End, DateTime? ScheduledStart, DateTime? ScheduledEnd) ParseWhen(
+        string? date, string? startTime, string? endTime, string? scheduledStartTime, string? scheduledEndTime, DateTime today, List<string> warnings)
+    {
+        var day = TripQueryService.ParseDay(date, "date")
+            ?? throw new McpException("A trip needs a date (YYYY-MM-DD): the day it was ridden.");
+        var start = ParseTime(startTime, day, "start_time");
+        var end = ParseTime(endTime, day, "end_time");
+        var scheduledStart = ParseTime(scheduledStartTime, day, "scheduled_start_time");
+        var scheduledEnd = ParseTime(scheduledEndTime, day, "scheduled_end_time");
+
+        // A bare clock time is on the trip's own day; an arrival "before" the departure is the next morning.
+        if (start.HasValue && end.HasValue && end < start && IsClockOnly(endTime))
+        {
+            end = end.Value.AddDays(1);
+            warnings.Add($"The arrival ({end:HH:mm}) is before the departure, so it is taken as the next day ({McpLookups.Day(end.Value)}).");
+        }
+        if (scheduledStart.HasValue && scheduledEnd.HasValue && scheduledEnd < scheduledStart && IsClockOnly(scheduledEndTime))
+        {
+            scheduledEnd = scheduledEnd.Value.AddDays(1);
+        }
+        if (start.HasValue && end.HasValue && end < start)
+        {
+            throw new McpException($"end_time ({McpLookups.LocalTime(end)}) is before start_time ({McpLookups.LocalTime(start)}).");
+        }
+        if (start.HasValue && end.HasValue && end - start > TimeSpan.FromHours(48))
+        {
+            throw new McpException("The trip would last more than two days: check the times.");
+        }
+        if (start.HasValue && Math.Abs((start.Value.Date - day).TotalDays) > 1)
+        {
+            warnings.Add($"start_time is on {McpLookups.Day(start.Value)}, the trip's date is {McpLookups.Day(day)}.");
+        }
+        if (day > today.AddDays(1))
+        {
+            warnings.Add($"{McpLookups.Day(day)} is in the future. OVDB records rides that happened.");
+        }
+        if (day.Year < 1900)
+        {
+            throw new McpException($"{McpLookups.Day(day)} is not a plausible date for a trip.");
+        }
+        return (day, start, end, scheduledStart, scheduledEnd);
+    }
+
+    public static List<TripPropertyInput> CleanProperties(IReadOnlyList<TripPropertyInput>? properties)
+    {
+        var cleanProperties = (properties ?? [])
+            .Select(p => new TripPropertyInput { Key = (p.Key ?? "").Trim(), Value = string.IsNullOrWhiteSpace(p.Value) ? null : p.Value.Trim(), Bool = p.Bool })
+            .ToList();
+        if (cleanProperties.Any(p => p.Key.Length == 0))
+        {
+            throw new McpException("Every property needs a key. resolve with kind 'property' lists the keys the user already uses.");
+        }
+        if (cleanProperties.Any(p => p.Value == null && p.Bool == null))
+        {
+            throw new McpException("Every property needs a value (text) or a bool (yes/no).");
+        }
+        return cleanProperties;
     }
 
     /// <summary>The things that usually mean this ride is already in OVDB, or about to be.</summary>
@@ -352,7 +371,7 @@ public class AddTripChange(
 
     /// <summary>Saves the trip and marks the chosen stations. The caller owns the transaction.</summary>
     /// <exception cref="McpException">The data moved on since the change was prepared.</exception>
-    public async Task<AddTripResult> ApplyAsync(int userId, AddTripRequest request, IReadOnlyCollection<int> markStations, CancellationToken cancellationToken)
+    public async Task<AddTripResult> ApplyAsync(int userId, AddTripRequest request, IReadOnlyDictionary<int, StationVisitLevel> markStations, CancellationToken cancellationToken)
     {
         var update = ToUpdate(request);
         // Checked again: the route or a map may have gone since the preview was made.
@@ -372,14 +391,15 @@ public class AddTripChange(
         var result = new AddTripResult { TripId = tripId, TripSnapshot = await SnapshotAsync(tripId, cancellationToken) ?? "" };
         if (markStations.Count > 0)
         {
+            var stationIds = markStations.Keys.ToList();
             var names = await dbContext.Stations.AsNoTracking()
-                .Where(s => markStations.Contains(s.Id))
+                .Where(s => stationIds.Contains(s.Id))
                 .ToDictionaryAsync(s => s.Id, s => s.Name, cancellationToken);
-            foreach (var stationId in markStations)
+            foreach (var (stationId, level) in markStations)
             {
                 var existing = await stationVisits.GetAsync(userId, stationId, cancellationToken);
                 var before = existing == null ? null : VisitState.Of(existing);
-                var marked = await stationVisits.MarkFromTripAsync(userId, stationId, StationVisitLevel.EntryExit, tripId, StationVisitSource.Assistant, cancellationToken);
+                var marked = await stationVisits.MarkFromTripAsync(userId, stationId, level, tripId, StationVisitSource.Assistant, cancellationToken);
                 result.Visits.Add(new VisitTouched
                 {
                     StationId = stationId,
@@ -392,6 +412,38 @@ public class AddTripChange(
         }
         return result;
     }
+
+    public IReadOnlyList<int> ProposedStations(string requestJson) => Read<AddTripRequest>(requestJson).ProposedStations;
+
+    async Task<(string ResultJson, AppliedChange Output)> IChangeKind.ApplyAsync(int userId, string requestJson, IReadOnlyCollection<int> markStations, CancellationToken cancellationToken)
+    {
+        var request = Read<AddTripRequest>(requestJson);
+        // A plain trip only ever proposes its route's ends: got on or off.
+        var result = await ApplyAsync(userId, request, markStations.ToDictionary(id => id, _ => StationVisitLevel.EntryExit), cancellationToken);
+        return (JsonSerializer.Serialize(result), new AppliedChange
+        {
+            TripId = result.TripId,
+            Link = lookups.RouteTripsLink(request.RouteId),
+            StationsMarked = result.Visits.Count > 0 ? result.Visits.Select(v => v.StationName).ToList() : null
+        });
+    }
+
+    Task<string?> IChangeKind.UndoRefusalAsync(int userId, string resultJson, CancellationToken cancellationToken) =>
+        UndoRefusalAsync(userId, Read<AddTripResult>(resultJson), cancellationToken);
+
+    async Task<string> IChangeKind.UndoAsync(int userId, string resultJson, CancellationToken cancellationToken)
+    {
+        var result = Read<AddTripResult>(resultJson);
+        await UndoAsync(userId, result, cancellationToken);
+        return $"Trip {result.TripId} was deleted.{VisitsPutBack(result)}";
+    }
+
+    public static string VisitsPutBack(AddTripResult result) =>
+        result.Visits.Count == 0 ? "" : $" {result.Visits.Count} station visit{(result.Visits.Count == 1 ? "" : "s")} put back as before.";
+
+    internal static T Read<T>(string? json) where T : class =>
+        (string.IsNullOrEmpty(json) ? null : JsonSerializer.Deserialize<T>(json))
+        ?? throw new McpException("This change has no usable record of what it was; it cannot be applied or undone.");
 
     // ---- undo ------------------------------------------------------------------------------------
 
@@ -476,7 +528,7 @@ public class AddTripChange(
 
     // ---- shared ----------------------------------------------------------------------------------
 
-    private static RouteInstanceUpdate ToUpdate(AddTripRequest request) => new()
+    public static RouteInstanceUpdate ToUpdate(AddTripRequest request) => new()
     {
         RouteId = request.RouteId,
         Date = request.Date,

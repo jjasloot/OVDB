@@ -1,9 +1,9 @@
 # OVDB MCP server — design
 
 Status: **steps 1 to 3 of the rollout (§12) are built, and the first half of step 4**, on branch
-`mcp-server` (2026-11-29): tokens, `/mcp`, the eleven read-only tools, and adding a trip as a
-change that is prepared, applied and can be undone. Importing a route and the Träwelling
-actions are still design. Reviewed against the code and the C#
+`mcp-server` (2026-11-29): tokens, `/mcp`, the eleven read-only tools, and two kinds of change
+that are prepared, applied and can be undone: adding a trip, and importing a route from
+OpenStreetMap (with its first trip). The Träwelling actions are still design. Reviewed against the code and the C#
 SDK (2.4.0); where building step 1 changed a detail, the text below says what was built.
 
 An [MCP](https://modelcontextprotocol.io) server inside `OV_DB` so an AI assistant (Claude Code,
@@ -361,12 +361,24 @@ written through `StationVisitService.MarkFromTripAsync` with source `Assistant`,
 trip; their prior state goes into the change's `Result`, and undo puts them back through the
 same service (`UnmarkAsync` for a visit that was new, `SetDatesAsync` otherwise).
 
-**`prepare_import_route(osm_relation_id, from_stop, to_stop, route_type, maps?, date?)`** — a new
-route from an OSM section, through the same path as `POST api/importer/addRoute`, including
-region assignment. `addRoute` puts the route on the user's default map; `maps` and
-`route_type` are set in the same change, so the route never sits half-configured. Can be
-combined with a trip in one change (`then_add_trip`), the usual case. Undo deletes the route
-only if no other trip has been added to it since.
+**`prepare_import_route(osm_relation_id, route_type_id, from_stop?, to_stop?, maps?, osm_date?,
+then_add_trip?)`** — a new route from an OSM relation, usually the section between two of its
+stops (the `osm_stop_id`s of `osm_line_stops`). **Built.** Created through `RouteImportService`,
+the same path as `POST api/importer/addRoute`, including region assignment; unlike the web
+importer, which puts the route on the default map and leaves the rest to the route editor, the
+type and the maps are set in the same change, so the route never sits half-configured.
+- `then_add_trip` (a date, optional times and properties) adds the first ride in the same
+  change — the usual case. Only then are station visits proposed, since a visit is dated from a
+  trip: the section's two ends as *got on/off*, the OSM stops between as *stopped* (a calling
+  pattern exists here, unlike for a plain trip), each only where it adds to the user's record,
+  and never a station the user dismissed in the app's own suggestions.
+- Warns when the user already has a route between the same two ends (either way round): adding
+  the trip there is usually what is wanted.
+- Refuses when OpenStreetMap has no track for the section. No straight lines between stops.
+- The stored request holds the relation and the stops, not the track; `apply_change` reads the
+  line again (still cached within a change's 15 minutes).
+- Undo deletes the trip (if any, with the checks of *add trip*) and then the route. It refuses
+  when the route has another trip by now, or was edited since.
 
 **`prepare_traewelling_action(status_id, action, route_id?)`** — `import` (onto a route),
 `ignore`, `apply_times`, `reimport`, `dismiss`. Undo per §6; undoing an `import` deletes the
@@ -378,9 +390,11 @@ the client supports it (§6). **`undo_change(change_id)`**, **`list_changes(limi
 built. `list_changes` is read-only and open to a token without write access; the other three
 are hidden from such a token and refused if called anyway.
 
-`prepare_add_trip` and `prepare_import_route` include a rendered preview (below; **not built
-yet** — for a trip on an existing route there is little to see, it matters for the import): the new
-route or trip drawn over the user's existing routes. The model can see a wrong OSM section — a
+`prepare_import_route` returns a rendered preview (below) ahead of its text: the section drawn
+dashed over the user's existing routes — the `line` subject of `render_map`.
+(`prepare_add_trip` has none: a trip on a route the user already has shows nothing new.) The
+preview does not wait for the station-to-route index: when that is being rebuilt, the picture
+comes without the user's own routes and says so. The model can see a wrong OSM section — a
 branch line, the wrong direction's stops — before anything is saved, and so can the user.
 
 ### Images
@@ -480,6 +494,12 @@ Needed for the write tools (built):
 - `IStationTripMatcher.FindStationsForRouteAsync`: the stations a trip on a route would explain,
   for a trip that does not exist yet. `FindStationsForTripAsync` is now built on it.
 - `StationVisitSource.Assistant`, for visits the user confirmed in a conversation.
+- **`RouteImportService`** (`OV_DB/Services/`): the body of `ImporterController`'s `addRoute` and
+  of `RoutesController.DeleteRoute`, called by those controllers and by the *import route*
+  change. With options the web importer does not pass: the route's type and maps.
+- Each kind of change is an `IChangeKind` (`OV_DB/Mcp/Changes/`): how its stored request is
+  applied and how that is undone. `apply_change` and `undo_change` only find the kind and run it
+  in a transaction.
 
 **Database portability.** The order relative to the Postgres migration
 (`docs/postgres-migration-plan.md`) hardly matters: that plan replaces all migrations with one
@@ -555,12 +575,14 @@ Usable early, risky last: nothing existing is touched until step 4.
    kinds with their undo and rendered previews, the change log on the profile page. Test here
    whether Claude Code and Claude Desktop answer the confirmation request (§6).
    **Built so far** (migration `AddMcpChanges`): the groundwork, write tokens (a checkbox when
-   creating one), the *add trip* kind with `prepare_add_trip`, `apply_change`, `undo_change`
-   and `list_changes`, the confirmation request, and the change log on the profile page; with
-   tests, and tried over HTTP against the seeded MariaDB. **Still to build:**
-   `prepare_import_route` (which moves the importer's `addRoute` into a service),
-   `prepare_traewelling_action`, and the rendered previews. **Still to test:** the confirmation
-   request in Claude Code and Claude Desktop.
+   creating one), the *add trip* and *import route* kinds (`prepare_add_trip`,
+   `prepare_import_route` with its picture, `apply_change`, `undo_change`, `list_changes`), the
+   confirmation request, and the change log on the profile page; with tests, and tried over
+   HTTP against the seeded MariaDB — the import with a real line from the real Overpass.
+   **Still to build:** `prepare_traewelling_action`. It acts on check-ins from a live Träwelling
+   account, which the local setup cannot exercise (background services off, no real token), so
+   it is better built with that account at hand. **Still to test:** the confirmation request in
+   Claude Code and Claude Desktop.
 5. MCP prompts; production.
 6. Later: bulk route edits, OAuth for claude.ai, then the network tools once
    `network-completion` is merged.

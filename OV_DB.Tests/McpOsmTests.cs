@@ -230,8 +230,8 @@ public class OsmLineServiceTests
 /// <summary>The web importer's endpoints answer as they did before their logic moved into the service.</summary>
 public class ImporterControllerTests
 {
-    private static ImporterController Controller(FakeOverpass overpass, OVDBDatabaseContext context = null) =>
-        new(context ?? NewContext(), Mock.Of<IRouteRegionsService>(), Service(overpass));
+    private static ImporterController Controller(FakeOverpass overpass) =>
+        new(Service(overpass));
 
     [Fact]
     public async Task FindNeedsAReference_AndSaysSoWhenOpenStreetMapIsDown()

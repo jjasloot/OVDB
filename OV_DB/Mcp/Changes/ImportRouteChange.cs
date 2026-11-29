@@ -1,0 +1,391 @@
+#nullable enable
+using Microsoft.EntityFrameworkCore;
+using ModelContextProtocol;
+using OV_DB.Mcp.Tools;
+using OV_DB.Models;
+using OV_DB.Services;
+using OVDB_database.Database;
+using OVDB_database.Models;
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace OV_DB.Mcp.Changes;
+
+/// <summary>What was asked for, as stored with the change. The line itself is read from OpenStreetMap again when applying.</summary>
+public sealed class ImportRouteRequest
+{
+    public long OsmRelationId { get; set; }
+    public long? FromStop { get; set; }
+    public long? ToStop { get; set; }
+    /// <summary>The line as OpenStreetMap had it on this day (YYYY-MM-DD); null for now.</summary>
+    public string? OsmDate { get; set; }
+    public int RouteTypeId { get; set; }
+    /// <summary>The maps to put the route on; empty for the user's default map.</summary>
+    public List<int> Maps { get; set; } = [];
+    /// <summary>The first trip on the new route, added in the same change. Its route id is filled in when applying.</summary>
+    public AddTripRequest? Trip { get; set; }
+    public List<ProposedVisit> ProposedStations { get; set; } = [];
+}
+
+public sealed class ProposedVisit
+{
+    public int StationId { get; set; }
+    /// <summary><c>got_on_off</c> or <c>stopped</c>.</summary>
+    public string Level { get; set; } = VisitLevels.Stopped;
+}
+
+public sealed class ImportRouteResult
+{
+    public int RouteId { get; set; }
+    /// <summary>The route as created: an undo refuses once it no longer looks like this.</summary>
+    public string RouteSnapshot { get; set; } = "";
+    public AddTripResult? Trip { get; set; }
+}
+
+/// <summary>
+/// A new route from a line (or a section of one) in OpenStreetMap, optionally with its first trip:
+/// what the web importer does in three screens, as one change.
+/// </summary>
+/// <remarks>
+/// The route is created by <see cref="IRouteImportService"/> — the path <c>POST api/importer/addRoute</c>
+/// takes — and the trip by <see cref="AddTripChange"/>. OpenStreetMap is the only source of the
+/// track: where it has none for the section, there is nothing to import.
+/// </remarks>
+public class ImportRouteChange(
+    OVDBDatabaseContext dbContext,
+    OsmLineReader osmLines,
+    IRouteImportService routeImport,
+    AddTripChange addTrip,
+    McpLookups lookups) : IChangeKind
+{
+    public const string KindName = "import_route";
+    public string Kind => KindName;
+
+    // ---- prepare ---------------------------------------------------------------------------------
+
+    public async Task<(ImportRouteRequest Request, ChangePreview Preview)> PrepareAsync(
+        int userId, long osmRelationId, long? fromStop, long? toStop, int routeTypeId, IReadOnlyList<int>? maps, string? osmDate,
+        TripInput? trip, DateTime today, CancellationToken cancellationToken)
+    {
+        var dutch = await lookups.PrefersDutchAsync(userId, cancellationToken);
+
+        // The user's own data first: none of this is worth an OpenStreetMap lookup if it is wrong.
+        var type = await dbContext.RouteTypes.AsNoTracking()
+            .Where(t => t.TypeId == routeTypeId && t.UserId == userId)
+            .Select(t => new { t.Name, t.NameNL })
+            .SingleOrDefaultAsync(cancellationToken)
+            ?? throw new McpException($"Route type {routeTypeId} is not one of the user's. get_profile lists their route types with ids.");
+
+        var requestedMaps = (maps ?? []).Distinct().ToList();
+        var userMaps = await dbContext.Maps.AsNoTracking()
+            .Where(m => m.UserId == userId)
+            .Select(m => new { m.MapId, m.Name, m.Default })
+            .ToListAsync(cancellationToken);
+        var foreign = requestedMaps.Except(userMaps.Select(m => m.MapId)).ToList();
+        if (foreign.Count > 0)
+        {
+            throw new McpException($"Not maps of this user: {string.Join(", ", foreign)}. get_profile lists their maps.");
+        }
+        if (userMaps.Count == 0)
+        {
+            throw new McpException("The user has no map to put a route on; they need to create one in the app first.");
+        }
+        // Without a choice: the default map, as the app's own importer does.
+        var onMaps = requestedMaps.Count > 0
+            ? userMaps.Where(m => requestedMaps.Contains(m.MapId)).ToList()
+            : [userMaps.FirstOrDefault(m => m.Default == true) ?? userMaps[0]];
+
+        var warnings = new List<string>();
+        AddTripRequest? tripRequest = null;
+        if (trip != null)
+        {
+            var (day, start, end, scheduledStart, scheduledEnd) = AddTripChange.ParseWhen(
+                trip.Date, trip.StartTime, trip.EndTime, trip.ScheduledStartTime, trip.ScheduledEndTime, today, warnings);
+            tripRequest = new AddTripRequest
+            {
+                Date = day,
+                Start = start,
+                End = end,
+                ScheduledStart = scheduledStart,
+                ScheduledEnd = scheduledEnd,
+                Properties = AddTripChange.CleanProperties(trip.Properties)
+            };
+        }
+
+        var relation = await osmLines.RelationAsync(osmRelationId, osmDate, userId, cancellationToken);
+        var stops = OsmLineReader.Section(relation, fromStop, toStop);
+        var line = osmLines.ReadSection(relation, fromStop, toStop);
+        var km = routeImport.MeasureKm(line);
+        if (km == null)
+        {
+            throw new McpException(
+                "OpenStreetMap has no track for this " + (fromStop == null ? "line" : "section") +
+                ", so there is nothing to import: OVDB only takes a route's geometry from OpenStreetMap. Another relation of the same line (the other direction, a variant) may have it.");
+        }
+
+        var existing = await SimilarRoutesAsync(userId, line, dutch, cancellationToken);
+        warnings.AddRange(existing);
+        if (relation.Tags.TryGetValue("fixme", out var fixme) && !string.IsNullOrWhiteSpace(fixme))
+        {
+            warnings.Add($"OpenStreetMap mappers flagged this line as incomplete: \"{fixme}\". Check the picture.");
+        }
+        if (stops.Count < 2)
+        {
+            warnings.Add("This section has fewer than two stops in OpenStreetMap.");
+        }
+
+        var request = new ImportRouteRequest
+        {
+            OsmRelationId = osmRelationId,
+            FromStop = fromStop,
+            ToStop = toStop,
+            OsmDate = string.IsNullOrWhiteSpace(osmDate) ? null : osmDate.Trim(),
+            RouteTypeId = routeTypeId,
+            Maps = requestedMaps,
+            Trip = tripRequest
+        };
+
+        var proposals = tripRequest == null ? [] : await ProposeStationsAsync(userId, stops, tripRequest.Date, cancellationToken);
+        request.ProposedStations = proposals.Select(p => new ProposedVisit { StationId = p.StationId, Level = p.Level }).ToList();
+
+        var diff = new Dictionary<string, string>();
+        void Add(string key, string? value)
+        {
+            if (!string.IsNullOrWhiteSpace(value))
+            {
+                diff[key] = value;
+            }
+        }
+        Add("name", line.Name);
+        Add("from", line.From);
+        Add("to", line.To);
+        Add("line_number", line.Ref);
+        Add("operator", line.Operator);
+        Add("length_km", McpLookups.Km(km.Value).ToString(CultureInfo.InvariantCulture));
+        Add("stops", string.Join(" – ", stops.Select(OsmLineReader.StopName)));
+        Add("type", McpLookups.Pick(dutch, type.Name, type.NameNL));
+        Add("on_maps", string.Join(", ", onMaps.Select(m => m.Name)));
+        Add("source", $"https://www.openstreetmap.org/relation/{osmRelationId}" + (request.OsmDate == null ? "" : $" as of {request.OsmDate}"));
+        if (tripRequest != null)
+        {
+            Add("trip_date", McpLookups.Day(tripRequest.Date));
+            Add("trip_start", McpLookups.LocalTime(tripRequest.Start));
+            Add("trip_end", McpLookups.LocalTime(tripRequest.End));
+            Add("trip_scheduled_start", McpLookups.LocalTime(tripRequest.ScheduledStart));
+            Add("trip_scheduled_end", McpLookups.LocalTime(tripRequest.ScheduledEnd));
+            Add("trip_properties", tripRequest.Properties.Count == 0 ? null : string.Join("; ", tripRequest.Properties.Select(p => p.Value != null ? $"{p.Key}: {p.Value}" : $"{p.Key}: {(p.Bool == true ? "yes" : "no")}")));
+        }
+
+        var withTrip = tripRequest == null ? "" : $", and add a trip on it on {McpLookups.Day(tripRequest.Date)}";
+        var preview = new ChangePreview
+        {
+            Summary = $"Import the route \"{line.Name}\" ({McpLookups.Km(km.Value).ToString(CultureInfo.InvariantCulture)} km, {stops.Count} stops) from OpenStreetMap{withTrip}.",
+            Diff = diff,
+            Warnings = warnings.Count > 0 ? warnings : null,
+            StationVisits = proposals.Count > 0 ? proposals : null,
+            Undo = "Can be undone for 7 days: the trip (if one was added) and the route are deleted and any station visit that was marked is put back. " +
+                   "Undo refuses once the route has been edited or has another trip on it."
+        };
+        return (request, preview);
+    }
+
+    /// <summary>Routes the user already has that look like this one: importing it again is rarely what is wanted.</summary>
+    private async Task<List<string>> SimilarRoutesAsync(int userId, OSMLineDTO line, bool dutch, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(line.From) || string.IsNullOrWhiteSpace(line.To))
+        {
+            return [];
+        }
+        var owned = dbContext.Routes.AsNoTracking().Where(r => r.RouteMaps.Any(rm => rm.Map.UserId == userId));
+        // Either way round: OVDB does not record which way a route was ridden.
+        var forwards = owned.Where(NameMatch.Is<Route>(r => r.From, line.From.Trim())).Where(NameMatch.Is<Route>(r => r.To, line.To.Trim()));
+        var backwards = owned.Where(NameMatch.Is<Route>(r => r.From, line.To.Trim())).Where(NameMatch.Is<Route>(r => r.To, line.From.Trim()));
+        var candidates = new[] { forwards, backwards }
+            .Select(query => query.Select(r => new { r.RouteId, r.Name, r.NameNL, r.LineNumber, Trips = r.RouteInstances.Count }).Take(5))
+            .ToList();
+        var found = (await candidates[0].ToListAsync(cancellationToken)).Concat(await candidates[1].ToListAsync(cancellationToken))
+            .DistinctBy(r => r.RouteId)
+            .ToList();
+        return found
+            .Select(r =>
+                $"The user already has a route between these ends: \"{McpLookups.Pick(dutch, r.Name, r.NameNL)}\" (route {r.RouteId}" +
+                (string.IsNullOrWhiteSpace(r.LineNumber) ? "" : $", line {r.LineNumber}") +
+                $", {r.Trips} trip{(r.Trips == 1 ? "" : "s")}). If it is the same line, add the trip there with prepare_add_trip instead of importing it again.")
+            .ToList();
+    }
+
+    /// <summary>
+    /// What OpenStreetMap's calling pattern suggests for a ride over the whole section: got on or off
+    /// at its two ends, stopped at the stations between. Only where that adds to the user's record.
+    /// </summary>
+    private async Task<List<StationProposal>> ProposeStationsAsync(int userId, IReadOnlyList<OsmStop> stops, DateTime date, CancellationToken cancellationToken)
+    {
+        var matched = await osmLines.MatchAsync(stops, cancellationToken);
+        var ids = matched.Where(m => m != null).Select(m => m!.StationId).Distinct().ToList();
+        if (ids.Count == 0)
+        {
+            return [];
+        }
+        var visits = await dbContext.StationVisits.AsNoTracking()
+            .Where(v => v.UserId == userId && ids.Contains(v.StationId))
+            .ToDictionaryAsync(v => v.StationId, cancellationToken);
+        // "Not this one" in the app's own suggestions is respected here too.
+        var dismissed = (await dbContext.StationSuggestionDismissals.AsNoTracking()
+            .Where(d => d.UserId == userId && ids.Contains(d.StationId))
+            .Select(d => d.StationId)
+            .ToListAsync(cancellationToken)).ToHashSet();
+
+        var ends = new HashSet<int>();
+        if (matched[0] is { } first)
+        {
+            ends.Add(first.StationId);
+        }
+        if (matched[^1] is { } last)
+        {
+            ends.Add(last.StationId);
+        }
+
+        var proposals = new List<StationProposal>();
+        var seen = new HashSet<int>();
+        foreach (var station in matched)
+        {
+            if (station == null || dismissed.Contains(station.StationId) || !seen.Add(station.StationId))
+            {
+                continue;
+            }
+            var gotOnOff = ends.Contains(station.StationId);
+            visits.TryGetValue(station.StationId, out var visit);
+            var known = gotOnOff ? visit?.FirstEntryExitDate : visit?.FirstStoppedDate;
+            if (known.HasValue && known <= date)
+            {
+                continue;
+            }
+            proposals.Add(new StationProposal
+            {
+                StationId = station.StationId,
+                Name = station.StationName,
+                Level = gotOnOff ? VisitLevels.GotOnOff : VisitLevels.Stopped,
+                Effect = visit == null ? "new" : "earlier_first_date",
+                Why = gotOnOff
+                    ? "The section starts or ends here."
+                    : "OpenStreetMap lists it as a stop of this line between the two ends. Whether this train called there is for the user to say."
+            });
+        }
+        return proposals;
+    }
+
+    // ---- apply -----------------------------------------------------------------------------------
+
+    public IReadOnlyList<int> ProposedStations(string requestJson) =>
+        AddTripChange.Read<ImportRouteRequest>(requestJson).ProposedStations.Select(p => p.StationId).ToList();
+
+    public async Task<(string ResultJson, AppliedChange Output)> ApplyAsync(int userId, string requestJson, IReadOnlyCollection<int> markStations, CancellationToken cancellationToken)
+    {
+        var request = AddTripChange.Read<ImportRouteRequest>(requestJson);
+        // Read again rather than stored: a track is large, and within the minutes a change lives
+        // the lookup is still remembered.
+        var relation = await osmLines.RelationAsync(request.OsmRelationId, request.OsmDate, userId, cancellationToken);
+        _ = OsmLineReader.Section(relation, request.FromStop, request.ToStop);
+        var line = osmLines.ReadSection(relation, request.FromStop, request.ToStop);
+
+        Route route;
+        try
+        {
+            route = await routeImport.ImportAsync(userId, line, new RouteImportOptions { RouteTypeId = request.RouteTypeId, MapIds = request.Maps }, cancellationToken);
+        }
+        catch (InvalidOperationException exception)
+        {
+            throw new McpException($"The route could not be imported: {exception.Message} Nothing was saved.");
+        }
+
+        var result = new ImportRouteResult { RouteId = route.RouteId, RouteSnapshot = await SnapshotAsync(route.RouteId, cancellationToken) ?? "" };
+        if (request.Trip != null)
+        {
+            request.Trip.RouteId = route.RouteId;
+            var levels = request.ProposedStations
+                .Where(p => markStations.Contains(p.StationId))
+                .ToDictionary(p => p.StationId, p => p.Level == VisitLevels.GotOnOff ? StationVisitLevel.EntryExit : StationVisitLevel.Stopped);
+            result.Trip = await addTrip.ApplyAsync(userId, request.Trip, levels, cancellationToken);
+        }
+
+        return (JsonSerializer.Serialize(result), new AppliedChange
+        {
+            RouteId = route.RouteId,
+            TripId = result.Trip?.TripId,
+            Link = lookups.RouteLink(route.RouteId),
+            StationsMarked = result.Trip is { Visits.Count: > 0 } trip ? trip.Visits.Select(v => v.StationName).ToList() : null
+        });
+    }
+
+    // ---- undo ------------------------------------------------------------------------------------
+
+    public async Task<string?> UndoRefusalAsync(int userId, string resultJson, CancellationToken cancellationToken)
+    {
+        var result = AddTripChange.Read<ImportRouteResult>(resultJson);
+        var snapshot = await SnapshotAsync(result.RouteId, cancellationToken);
+        if (snapshot == null)
+        {
+            return $"Route {result.RouteId} no longer exists: it was deleted in the app, so there is nothing left to undo.";
+        }
+        if (snapshot != result.RouteSnapshot)
+        {
+            return $"Route {result.RouteId} was edited after it was imported (its name, ends, type, maps or other details differ). Undo would throw that edit away; delete the route in the app if it should go.";
+        }
+        var otherTrips = await dbContext.RouteInstances.AsNoTracking()
+            .CountAsync(ri => ri.RouteId == result.RouteId && (result.Trip == null || ri.RouteInstanceId != result.Trip.TripId), cancellationToken);
+        if (otherTrips > 0)
+        {
+            return $"Route {result.RouteId} has {otherTrips} other trip{(otherTrips == 1 ? "" : "s")} on it by now. Deleting the route would delete {(otherTrips == 1 ? "it" : "them")} too.";
+        }
+        return result.Trip == null ? null : await addTrip.UndoRefusalAsync(userId, result.Trip, cancellationToken);
+    }
+
+    public async Task<string> UndoAsync(int userId, string resultJson, CancellationToken cancellationToken)
+    {
+        var result = AddTripChange.Read<ImportRouteResult>(resultJson);
+        var message = $"Route {result.RouteId} was deleted.";
+        if (result.Trip != null)
+        {
+            await addTrip.UndoAsync(userId, result.Trip, cancellationToken);
+            message = $"Trip {result.Trip.TripId} and route {result.RouteId} were deleted.{AddTripChange.VisitsPutBack(result.Trip)}";
+        }
+        await routeImport.DeleteAsync(userId, result.RouteId, cancellationToken);
+        return message;
+    }
+
+    /// <summary>What the user can edit about a route, as one comparable string; null when the route is gone. Not its track: megabytes, and not editable.</summary>
+    private async Task<string?> SnapshotAsync(int routeId, CancellationToken cancellationToken)
+    {
+        var route = await dbContext.Routes.AsNoTracking()
+            .Where(r => r.RouteId == routeId)
+            .Select(r => new
+            {
+                r.Name, r.NameNL, r.Description, r.DescriptionNL, r.From, r.To, r.LineNumber, r.OperatingCompany,
+                r.RouteTypeId, r.OverrideColour, r.OverrideDistance
+            })
+            .SingleOrDefaultAsync(cancellationToken);
+        if (route == null)
+        {
+            return null;
+        }
+        var maps = await dbContext.RoutesMaps.AsNoTracking().Where(rm => rm.RouteId == routeId).Select(rm => rm.MapId).ToListAsync(cancellationToken);
+        var operators = await dbContext.Routes.AsNoTracking().Where(r => r.RouteId == routeId).SelectMany(r => r.Operators.Select(o => o.Id)).ToListAsync(cancellationToken);
+        return JsonSerializer.Serialize(new { route, Maps = maps.Order().ToList(), Operators = operators.Order().ToList() });
+    }
+}
+
+/// <summary>The first trip on a route that is being imported: the same fields as prepare_add_trip, without the route.</summary>
+public sealed class TripInput
+{
+    public string? Date { get; set; }
+    public string? StartTime { get; set; }
+    public string? EndTime { get; set; }
+    public string? ScheduledStartTime { get; set; }
+    public string? ScheduledEndTime { get; set; }
+    public TripPropertyInput[]? Properties { get; set; }
+}

@@ -183,6 +183,7 @@ namespace OV_DB
             services.AddScoped<IAchievementService, AchievementService>();
             services.AddScoped<IStationVisitService, StationVisitService>();
             services.AddScoped<IRouteInstanceService, RouteInstanceService>();
+            services.AddScoped<IRouteImportService, RouteImportService>();
             services.AddScoped<IStationTripMatcher, StationTripMatcher>();
             services.AddScoped<IStationSuggestionService, StationSuggestionService>();
             // Singleton so the ~65 MB route/station index is built once and shared, then dropped
