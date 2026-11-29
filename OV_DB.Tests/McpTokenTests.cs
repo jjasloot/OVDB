@@ -282,14 +282,15 @@ public class McpTokensControllerTests
     }
 
     [Fact]
-    public async Task AWriteTokenCannotBeCreatedWhileTheServerIsReadOnly()
+    public async Task ATokenCanWriteOnlyWhenItWasMadeTo()
     {
         var (controller, context) = await SetUpAsync();
 
-        var result = await controller.Create(new() { Name = "laptop", CanWrite = true }, default);
+        await controller.Create(new() { Name = "reads" }, default);
+        await controller.Create(new() { Name = "writes", CanWrite = true }, default);
 
-        Assert.IsType<Microsoft.AspNetCore.Mvc.BadRequestObjectResult>(result.Result);
-        Assert.Empty(context.McpTokens);
+        Assert.False(context.McpTokens.Single(t => t.Name == "reads").CanWrite);
+        Assert.True(context.McpTokens.Single(t => t.Name == "writes").CanWrite);
     }
 
     [Fact]

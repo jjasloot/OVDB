@@ -13,6 +13,11 @@ namespace OVDB_database.Enums
         /// <summary>Ticked from the suggestions shown after importing a route.</summary>
         ImportSuggested = 3,
         /// <summary>Dated during the backfill review.</summary>
-        Backfill = 4
+        Backfill = 4,
+        /// <summary>
+        /// Confirmed by the user in a conversation with an AI assistant, which then wrote it through
+        /// the MCP server. Still the user's own decision: the assistant proposes, the user answers.
+        /// </summary>
+        Assistant = 5
     }
 }

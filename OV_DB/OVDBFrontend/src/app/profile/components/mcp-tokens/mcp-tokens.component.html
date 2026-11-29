@@ -106,6 +106,10 @@
           {{ 'PROFILE.MCP_CREATE_TOKEN' | translate }}
         </button>
       </div>
+      <mat-checkbox [formControl]="canWriteControl" class="write-checkbox">
+        {{ 'PROFILE.MCP_ALLOW_WRITE' | translate }}
+      </mat-checkbox>
+      <p class="write-hint">{{ 'PROFILE.MCP_ALLOW_WRITE_HINT' | translate }}</p>
       }
     </div>
 
@@ -148,6 +152,33 @@
           {{ 'PROFILE.MCP_DISMISS' | translate }}
         </button>
       </div>
+    </div>
+    }
+
+    <!-- What assistants changed -->
+    @if (changes().length > 0) {
+    <div class="change-log">
+      <h3 class="form-title">{{ 'PROFILE.MCP_CHANGES_TITLE' | translate }}</h3>
+      <p class="write-hint">{{ 'PROFILE.MCP_CHANGES_EXPLANATION' | translate }}</p>
+      @for (change of changes(); track change.id) {
+      <div class="change-row">
+        <span class="scope-badge" [class]="'change-' + change.status">
+          {{ ('PROFILE.MCP_CHANGE_STATUS.' + change.status) | translate }}
+        </span>
+        <div class="change-details">
+          <span class="change-summary">{{ change.summary }}</span>
+          <div class="token-meta">
+            <span>{{ formatDate(change.appliedAt ?? change.createdAt) }}</span>
+            @if (change.tokenName; as tokenName) {
+            <span>{{ 'PROFILE.MCP_CHANGE_BY' | translate: { name: tokenName } }}</span>
+            }
+            @if (change.undoneAt; as undoneAt) {
+            <span>{{ 'PROFILE.MCP_CHANGE_UNDONE_ON' | translate }}: {{ formatDate(undoneAt) }}</span>
+            }
+          </div>
+        </div>
+      </div>
+      }
     </div>
     }
   </mat-card-content>

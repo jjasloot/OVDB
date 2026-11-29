@@ -1,8 +1,9 @@
 # OVDB MCP server — design
 
-Status: **steps 1 to 3 of the rollout (§12) are built** on branch `mcp-server` (2026-11-29):
-tokens, `/mcp`, and the eleven read-only tools — the OSM ones and `render_map` included. The
-write tools (step 4) are design. Reviewed against the code and the C#
+Status: **steps 1 to 3 of the rollout (§12) are built, and the first half of step 4**, on branch
+`mcp-server` (2026-11-29): tokens, `/mcp`, the eleven read-only tools, and adding a trip as a
+change that is prepared, applied and can be undone. Importing a route and the Träwelling
+actions are still design. Reviewed against the code and the C#
 SDK (2.4.0); where building step 1 changed a detail, the text below says what was built.
 
 An [MCP](https://modelcontextprotocol.io) server inside `OV_DB` so an AI assistant (Claude Code,
@@ -167,15 +168,20 @@ in a minute" as a tool error.
 
 New table `McpChanges`: `Id` (GUID), `UserId`, `TokenId`, `Kind`, `Request` (JSON), `Preview`
 (JSON shown to the user), `Result` (JSON: the ids the change created and the few prior values
-its undo needs), `Status` (`Prepared`, `Applied`, `Undone`, `Expired`, `Failed`), `CreatedAt`,
-`ExpiresAt`, `AppliedAt`, `UndoneAt`.
+its undo needs), `Status` (`Prepared`, `Applied`, `Undone`, `Failed`), `CreatedAt`,
+`ExpiresAt`, `AppliedAt`, `UndoneAt`. "Expired" is not stored: a prepared change past its
+`ExpiresAt` reads as expired, so no job has to flip anything. `Status` is a concurrency token:
+of two calls applying the same change at once, the second finds the status moved on and its
+whole transaction rolls back.
 
 - `prepare_*` validates exactly as the save would, builds the preview and the warnings, stores a
   `Prepared` row and returns `{ change_id, summary, diff, warnings, expires_at }`. Nothing else
   is written. A prepared change expires after 15 minutes.
 - `apply_change(change_id)` re-validates (the data may have moved on), commits through the
   service in one transaction, records `Result`, and returns links to what changed. Applying an
-  expired, applied or foreign change fails with a reason.
+  expired, applied or foreign change fails with a reason. (The app's database connection
+  retries on failure, so the transaction runs inside EF's execution strategy and starts from a
+  cleared change tracker each attempt.)
 - `undo_change(change_id)`, for 7 days. **Undo is written per kind** — there are three kinds in
   v1, each with an obvious inverse (below) — not a generic snapshot-and-restore engine. Each
   undo first checks that what it would remove or reset is still as the change left it; if the
@@ -199,6 +205,14 @@ question carries the change's summary and warnings; only "yes" applies it. With 
 cannot do this, `apply_change` proceeds as a normal call — the model-mediated confirmation,
 the audit log and undo are the safety net there. Whether Claude Code and Claude Desktop answer
 these requests today is to be tested in rollout step 4, not assumed.
+
+Built as described: `apply_change` throws `InputRequiredException` with one elicitation (the
+summary, the details, every warning, "Save this to OVDB?", no fields) when
+`McpServer.IsMrtrSupported` and the client declares elicitation; on the retried call only an
+explicit accept applies, and decline or cancel returns `not_applied` with nothing saved. The
+result says which it was ("confirmed by the user in the client" / "not asked by the server").
+Verified end to end with the SDK's own client over stateless HTTP; **not yet tried with Claude
+Code or Claude Desktop**.
 
 Warnings `prepare_add_trip` must produce:
 - a trip on the same route on the same day already exists;
@@ -328,19 +342,24 @@ nothing about the user's travel. The inbox has no route suggestions to pass on.)
 
 All return a pending change (§6). Write scope required.
 
-**`prepare_add_trip(route_id, date, start_time?, end_time?, properties?, extra_maps?)`** —
-a trip on an existing route (one that is on the user's maps; `extra_maps` are the user's own).
-Times are clock-face times at the station. Goes through the same save path as
+**`prepare_add_trip(route_id, date, start_time?, end_time?, scheduled_start_time?,
+scheduled_end_time?, properties?, extra_maps?)`** — a trip on an existing route (one that is on
+the user's maps; `extra_maps` are the user's own). **Built.** Times are clock-face times at the
+station: `HH:mm` on the trip's date (an arrival before the departure is the next day, and the
+preview says so) or `YYYY-MM-DDTHH:mm`. Saved through `RouteInstanceService`, the same path as
 `PUT api/routes/instances`. Undo deletes the trip, and reverts any station visits it marked.
 
-**Station visits, always confirmed.** The web app answers a saved trip with station suggestions
-(`stationSuggestions`, never stored); the preview carries the same proposals: the route's
-endpoints as *got on/off*, stations matched from a calling pattern as *stopped*, each with
-whether it is new or would only move a first date earlier. Stations the line merely passes are
-never proposed. The model shows them and asks; `apply_change(change_id, station_visits)` then
-takes `none` (the default), `all`, or a list of station ids. The visits are written through
-`StationVisitService.MarkFromTripAsync`, dated from the trip, and their prior state goes into
-the change's `Result`, so undo restores them.
+**Station visits, always confirmed.** The preview proposes the stations at the route's two
+ends (`VisitEvidence.RouteEndpoint`) as *got on/off*, each with its effect: `new`, or
+`earlier_first_date` when the station is already marked and this trip predates it. A station
+already marked got on/off from an earlier date is not proposed (nothing to add), and stations
+the line merely passes never are. A plain trip has no calling pattern, so nothing is proposed
+as *stopped*; that comes with the Träwelling import, which has one. The model shows the
+proposals and asks; `apply_change` then takes `station_visits` (`none`, the default, or `all`)
+or `station_ids` (a selection, each of which must be among the proposals). The visits are
+written through `StationVisitService.MarkFromTripAsync` with source `Assistant`, dated from the
+trip; their prior state goes into the change's `Result`, and undo puts them back through the
+same service (`UnmarkAsync` for a visit that was new, `SetDatesAsync` otherwise).
 
 **`prepare_import_route(osm_relation_id, from_stop, to_stop, route_type, maps?, date?)`** — a new
 route from an OSM section, through the same path as `POST api/importer/addRoute`, including
@@ -354,10 +373,13 @@ only if no other trip has been added to it since.
 trip — the status is then no longer imported, and the next sweep (or a resync, for an old
 status) puts it back in the inbox. The preview states what undo will and will not do.
 
-**`apply_change(change_id, station_visits?)`** — asks the user to confirm where the client
-supports it (§6). **`undo_change(change_id)`**, **`list_changes(limit?)`**.
+**`apply_change(change_id, station_visits?, station_ids?)`** — asks the user to confirm where
+the client supports it (§6). **`undo_change(change_id)`**, **`list_changes(limit?)`**. All
+built. `list_changes` is read-only and open to a token without write access; the other three
+are hidden from such a token and refused if called anyway.
 
-`prepare_add_trip` and `prepare_import_route` include a rendered preview (below): the new
+`prepare_add_trip` and `prepare_import_route` include a rendered preview (below; **not built
+yet** — for a trip on an existing route there is little to see, it matters for the import): the new
 route or trip drawn over the user's existing routes. The model can see a wrong OSM section — a
 branch line, the wrong direction's stops — before anything is saved, and so can the user.
 
@@ -446,13 +468,18 @@ Needed for the OSM tools (built):
 - **`IStationTripMatcher.MatchEachStopAsync`**: the stop match kept per stop (which station each
   stop is, or none). `MatchStopsAsync` is now that list with the gaps and repeats taken out.
 
-Needed for the write tools:
-- **`RouteInstanceService`**: the body of `RoutesController.UpdateInstance` (validation,
-  ownership, maps, properties, Träwelling status linking, station suggestions), called by both
-  the controller and `prepare_add_trip`/`apply_change`.
-- A `ValidateOnly` mode (or a dry-run result type) on the save paths, so `prepare_*` runs the
-  exact validation without writing.
-- `PUT api/routes/{id}` refuses to remove a route's last map (§4).
+Needed for the write tools (built):
+- **`RouteInstanceService`** (`OV_DB/Services/`): the body of `RoutesController.UpdateInstance`
+  (ownership, the user's own maps, properties, duration, Träwelling status linking and the
+  inbox row's removal) and of `DeleteInstance`, called by the controller and by `apply_change`
+  / `undo_change`. Fetching station suggestions for an imported check-in stays in the
+  controller: it is a response to the web client, not part of the save.
+- `ValidateAsync` on that service: what `SaveAsync` would refuse, without writing.
+- `PUT api/routes/{id}` refuses to remove a route's last map (§4). The route editor already
+  stopped a save with no map selected, so this is the server-side backstop.
+- `IStationTripMatcher.FindStationsForRouteAsync`: the stations a trip on a route would explain,
+  for a trip that does not exist yet. `FindStationsForTripAsync` is now built on it.
+- `StationVisitSource.Assistant`, for visits the user confirmed in a conversation.
 
 **Database portability.** The order relative to the Postgres migration
 (`docs/postgres-migration-plan.md`) hardly matters: that plan replaces all migrations with one
@@ -527,6 +554,13 @@ Usable early, risky last: nothing existing is touched until step 4.
 4. **Writes:** `RouteInstanceService` and the last-map guard, `McpChanges`, the three change
    kinds with their undo and rendered previews, the change log on the profile page. Test here
    whether Claude Code and Claude Desktop answer the confirmation request (§6).
+   **Built so far** (migration `AddMcpChanges`): the groundwork, write tokens (a checkbox when
+   creating one), the *add trip* kind with `prepare_add_trip`, `apply_change`, `undo_change`
+   and `list_changes`, the confirmation request, and the change log on the profile page; with
+   tests, and tried over HTTP against the seeded MariaDB. **Still to build:**
+   `prepare_import_route` (which moves the importer's `addRoute` into a service),
+   `prepare_traewelling_action`, and the rendered previews. **Still to test:** the confirmation
+   request in Claude Code and Claude Desktop.
 5. MCP prompts; production.
 6. Later: bulk route edits, OAuth for claude.ai, then the network tools once
    `network-completion` is merged.

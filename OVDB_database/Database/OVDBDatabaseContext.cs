@@ -36,6 +36,7 @@ namespace OVDB_database.Database
         public DbSet<RefreshToken> RefreshTokens { get; set; }
         public DbSet<StationMergeIgnore> StationMergeIgnores { get; set; }
         public DbSet<McpToken> McpTokens { get; set; }
+        public DbSet<McpChange> McpChanges { get; set; }
 
         protected override void OnConfiguring(DbContextOptionsBuilder options)
         {
@@ -110,6 +111,19 @@ namespace OVDB_database.Database
                     .WithMany()
                     .HasForeignKey(e => e.UserId)
                     .OnDelete(DeleteBehavior.Cascade);
+            });
+
+            modelBuilder.Entity<McpChange>(entity =>
+            {
+                entity.HasOne(e => e.User)
+                    .WithMany()
+                    .HasForeignKey(e => e.UserId)
+                    .OnDelete(DeleteBehavior.Cascade);
+                // The log outlives the token that wrote it.
+                entity.HasOne(e => e.Token)
+                    .WithMany()
+                    .HasForeignKey(e => e.TokenId)
+                    .OnDelete(DeleteBehavior.SetNull);
             });
 
             // User entity configuration

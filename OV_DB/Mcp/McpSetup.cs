@@ -11,6 +11,7 @@ using ModelContextProtocol;
 using ModelContextProtocol.AspNetCore;
 using ModelContextProtocol.Protocol;
 using OV_DB.Mcp.Rendering;
+using OV_DB.Mcp.Changes;
 using OV_DB.Mcp.Tools;
 using System;
 using System.Text.Json;
@@ -42,7 +43,9 @@ public static class McpSetup
         "report which, and never turn \"passed nearby\" into \"stopped\". For a picture use `render_map`: it draws a " +
         "diagram of lines and station names, not a map. To plan a ride on a line the user may not know, find it in " +
         "OpenStreetMap with `osm_find_lines`, then `line_history` says per stop what is known of the user there — per " +
-        "station, never per stretch of track. This server is read-only.";
+        "station, never per stretch of track. Changing anything takes two steps and the user's yes in between: a " +
+        "`prepare_` tool checks and previews and saves nothing; show the user that preview with its warnings, and only when " +
+        "they agree call `apply_change`. Never mark a station visited unasked. A token without write access has no such tools.";
 
     /// <summary>
     /// How tool results are written: snake_case, and empty fields dropped so a result costs the
@@ -66,6 +69,8 @@ public static class McpSetup
         services.AddScoped<TripQueryService>();
         services.AddScoped<McpLookups>();
         services.AddScoped<StationFacts>();
+        services.AddScoped<McpChangeService>();
+        services.AddScoped<AddTripChange>();
         services.AddScoped<OsmLineReader>();
         services.AddScoped<DiagramDataService>();
         services.AddSingleton<IDiagramRenderer, DiagramRenderer>();
@@ -134,7 +139,8 @@ public static class McpSetup
             .WithTools<OsmTools>(JsonOptions)
             .WithTools<AchievementTools>(JsonOptions)
             .WithTools<TraewellingTools>(JsonOptions)
-            .WithTools<MapTools>(JsonOptions);
+            .WithTools<MapTools>(JsonOptions)
+            .WithTools<ChangeTools>(JsonOptions);
 
         return services;
     }

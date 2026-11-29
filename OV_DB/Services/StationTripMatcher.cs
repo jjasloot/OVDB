@@ -89,6 +89,11 @@ public interface IStationTripMatcher
     /// </summary>
     Task<StationTrips> FindStationTripsAsync(int userId, int stationId, CancellationToken cancellationToken = default);
     Task<IReadOnlyList<StationCandidate>> FindStationsForTripAsync(int userId, int routeInstanceId, CancellationToken cancellationToken = default);
+    /// <summary>
+    /// The same for a route with no trip on it yet: which stations would a trip on it explain. For a
+    /// caller proposing station visits before the trip exists.
+    /// </summary>
+    Task<IReadOnlyList<StationCandidate>> FindStationsForRouteAsync(int userId, int routeId, CancellationToken cancellationToken = default);
     Task<IReadOnlyList<StationCandidate>> MatchStopsAsync(IEnumerable<StopPoint> stops, CancellationToken cancellationToken = default);
     /// <summary>
     /// The same match kept per stop: for each stop, in the order given, the station it is — or null
@@ -258,10 +263,20 @@ public class StationTripMatcher(OVDBDatabaseContext dbContext, IMatcherIndexCach
 
     public async Task<IReadOnlyList<StationCandidate>> FindStationsForTripAsync(int userId, int routeInstanceId, CancellationToken cancellationToken = default)
     {
-        var trip = await dbContext.RouteInstances.AsNoTracking()
+        var routeId = await dbContext.RouteInstances.AsNoTracking()
             .Where(ri => ri.RouteInstanceId == routeInstanceId)
             .Where(ri => ri.Route.RouteMaps.Any(rm => rm.Map.UserId == userId))
-            .Select(ri => new { ri.RouteId, ri.Route.From, ri.Route.To, ri.Route.LineString })
+            .Select(ri => (int?)ri.RouteId)
+            .SingleOrDefaultAsync(cancellationToken);
+        return routeId is { } id ? await FindStationsForRouteAsync(userId, id, cancellationToken) : [];
+    }
+
+    public async Task<IReadOnlyList<StationCandidate>> FindStationsForRouteAsync(int userId, int routeId, CancellationToken cancellationToken = default)
+    {
+        var trip = await dbContext.Routes.AsNoTracking()
+            .Where(r => r.RouteId == routeId)
+            .Where(r => r.RouteMaps.Any(rm => rm.Map.UserId == userId))
+            .Select(r => new { r.RouteId, r.From, r.To, r.LineString })
             .SingleOrDefaultAsync(cancellationToken);
         if (trip?.LineString == null)
         {

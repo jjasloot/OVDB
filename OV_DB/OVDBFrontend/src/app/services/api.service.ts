@@ -36,7 +36,7 @@ import { Replay, StationReplay } from "../models/replay.model";
 import { Achievements } from "../models/achievements.model";
 import { Features } from "../models/features.model";
 import { UserProfile, UpdateProfile, ChangePassword, TraewellingTagMapping, TrainlogOperatorMapping } from "../models/user-profile.model";
-import { McpToken, CreateMcpToken, CreatedMcpToken } from "../models/mcp-token.model";
+import { McpToken, CreateMcpToken, CreatedMcpToken, McpChange } from "../models/mcp-token.model";
 import { RouteInstanceListResponseDTO } from "../models/routeInstanceList.model";
 import { 
   TrawellingConnectionStatus, 
@@ -797,6 +797,13 @@ export class ApiService {
   revokeMcpToken(id: number): Observable<void> {
     return this.httpClient.delete<void>(
       environment.backend + "api/mcptokens/" + id
+    );
+  }
+
+  /** What assistants prepared, saved and undid through the MCP server, newest first. */
+  getMcpChanges(): Observable<McpChange[]> {
+    return this.httpClient.get<McpChange[]>(
+      environment.backend + "api/mcptokens/changes"
     );
   }
 

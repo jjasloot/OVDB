@@ -63,7 +63,7 @@ public class RouteInstanceUpdateOwnershipTests
     {
         var (controller, context) = await SetUpAsync();
 
-        await controller.UpdateInstance(NewTrip(MyMap, TheirMap), Mock.Of<IStationSuggestionService>());
+        await controller.UpdateInstance(NewTrip(MyMap, TheirMap), Mock.Of<IStationSuggestionService>(), new RouteInstanceService(context, Mock.Of<ITimezoneService>()));
 
         var maps = await context.Set<RouteInstanceMap>().Select(m => m.MapId).ToListAsync();
         Assert.Equal(new[] { MyMap }, maps);
@@ -78,7 +78,7 @@ public class RouteInstanceUpdateOwnershipTests
 
         var update = NewTrip(TheirMap);
         update.RouteInstanceId = 5;
-        await controller.UpdateInstance(update, Mock.Of<IStationSuggestionService>());
+        await controller.UpdateInstance(update, Mock.Of<IStationSuggestionService>(), new RouteInstanceService(context, Mock.Of<ITimezoneService>()));
 
         Assert.Empty(await context.Set<RouteInstanceMap>().ToListAsync());
     }
@@ -94,7 +94,7 @@ public class RouteInstanceUpdateOwnershipTests
 
         var second = NewTrip(MyMap);
         second.TraewellingStatusId = "777";
-        var result = await controller.UpdateInstance(second, Mock.Of<IStationSuggestionService>());
+        var result = await controller.UpdateInstance(second, Mock.Of<IStationSuggestionService>(), new RouteInstanceService(context, Mock.Of<ITimezoneService>()));
 
         Assert.IsType<ConflictObjectResult>(result);
         Assert.Equal(1, await context.RouteInstances.CountAsync());
@@ -115,7 +115,7 @@ public class RouteInstanceUpdateOwnershipTests
 
         var second = NewTrip(MyMap);
         second.TraewellingStatusId = sentKey;
-        var result = await controller.UpdateInstance(second, Mock.Of<IStationSuggestionService>());
+        var result = await controller.UpdateInstance(second, Mock.Of<IStationSuggestionService>(), new RouteInstanceService(context, Mock.Of<ITimezoneService>()));
 
         Assert.IsType<ConflictObjectResult>(result);
         Assert.Equal(1, await context.RouteInstances.CountAsync());

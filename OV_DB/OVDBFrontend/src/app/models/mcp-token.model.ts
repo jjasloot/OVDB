@@ -18,3 +18,20 @@ export interface CreateMcpToken {
 export interface CreatedMcpToken extends McpToken {
   token: string;
 }
+
+/** Where a change an assistant prepared stands. */
+export type McpChangeStatus = 'prepared' | 'expired' | 'applied' | 'undone' | 'failed';
+
+/** One entry of the log of what assistants prepared, saved and undid through the MCP server. */
+export interface McpChange {
+  id: string;
+  kind: string;
+  status: McpChangeStatus;
+  /** One line, in English, written by the server: what the change is. */
+  summary: string;
+  /** The token that made it; null when that token's row is gone. */
+  tokenName: string | null;
+  createdAt: string;
+  appliedAt: string | null;
+  undoneAt: string | null;
+}

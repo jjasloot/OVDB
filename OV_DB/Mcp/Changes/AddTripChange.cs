@@ -1,0 +1,548 @@
+#nullable enable
+using Microsoft.EntityFrameworkCore;
+using ModelContextProtocol;
+using OV_DB.Models;
+using OV_DB.Services;
+using OVDB_database.Database;
+using OVDB_database.Enums;
+using OVDB_database.Models;
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace OV_DB.Mcp.Changes;
+
+/// <summary>What was asked for, as stored with the change. Times are clock-face times at the station.</summary>
+public sealed class AddTripRequest
+{
+    public int RouteId { get; set; }
+    public DateTime Date { get; set; }
+    public DateTime? Start { get; set; }
+    public DateTime? End { get; set; }
+    public DateTime? ScheduledStart { get; set; }
+    public DateTime? ScheduledEnd { get; set; }
+    public List<TripPropertyInput> Properties { get; set; } = [];
+    public List<int> ExtraMaps { get; set; } = [];
+    /// <summary>The stations the preview proposed: applying may mark these and no others.</summary>
+    public List<int> ProposedStations { get; set; } = [];
+}
+
+/// <summary>A property (tag) on a trip: a key with a text value, or a yes/no.</summary>
+public sealed class TripPropertyInput
+{
+    public string Key { get; set; } = "";
+    public string? Value { get; set; }
+    public bool? Bool { get; set; }
+}
+
+/// <summary>What applying it wrote, kept so the undo knows what to take back and can tell if any of it changed since.</summary>
+public sealed class AddTripResult
+{
+    public int TripId { get; set; }
+    /// <summary>The trip as saved: an undo refuses once it no longer looks like this.</summary>
+    public string TripSnapshot { get; set; } = "";
+    public List<VisitTouched> Visits { get; set; } = [];
+}
+
+/// <summary>One station visit the change marked: how it was before, and how the change left it.</summary>
+public sealed class VisitTouched
+{
+    public int StationId { get; set; }
+    public string StationName { get; set; } = "";
+    /// <summary>There was no visit before: the undo removes it again.</summary>
+    public bool WasNew { get; set; }
+    public VisitState? Before { get; set; }
+    public VisitState After { get; set; } = new();
+}
+
+public sealed class VisitState
+{
+    public DateTime? FirstStoppedDate { get; set; }
+    public int? FirstStoppedTripId { get; set; }
+    public DateTime? FirstEntryExitDate { get; set; }
+    public int? FirstEntryExitTripId { get; set; }
+    public bool DatingSkipped { get; set; }
+
+    public static VisitState Of(StationVisit visit) => new()
+    {
+        FirstStoppedDate = visit.FirstStoppedDate,
+        FirstStoppedTripId = visit.FirstStoppedRouteInstanceId,
+        FirstEntryExitDate = visit.FirstEntryExitDate,
+        FirstEntryExitTripId = visit.FirstEntryExitRouteInstanceId,
+        DatingSkipped = visit.DatingSkipped
+    };
+
+    public bool SameAs(VisitState other) =>
+        FirstStoppedDate == other.FirstStoppedDate && FirstStoppedTripId == other.FirstStoppedTripId &&
+        FirstEntryExitDate == other.FirstEntryExitDate && FirstEntryExitTripId == other.FirstEntryExitTripId;
+}
+
+/// <summary>A station the preview proposes to mark, and what marking it would change.</summary>
+public sealed class StationProposal
+{
+    public int StationId { get; set; }
+    public string Name { get; set; } = "";
+    /// <summary>Always <c>got_on_off</c> for now: the route's ends are the only stations a plain trip says anything about.</summary>
+    public string Level { get; set; } = VisitLevels.GotOnOff;
+    /// <summary><c>new</c>, or <c>earlier_first_date</c> when the station is already marked and this trip predates it.</summary>
+    public string Effect { get; set; } = "new";
+    public string Why { get; set; } = "";
+}
+
+/// <summary>What the user is shown before anything is written.</summary>
+public sealed class ChangePreview
+{
+    public string Summary { get; set; } = "";
+    public Dictionary<string, string> Diff { get; set; } = [];
+    public List<string>? Warnings { get; set; }
+    public List<StationProposal>? StationVisits { get; set; }
+    /// <summary>What undoing it will do, and when it will refuse.</summary>
+    public string Undo { get; set; } = "";
+}
+
+/// <summary>
+/// Adding a trip to a route the user already has: the checks and warnings before, the save through
+/// the app's own trip service, and taking it back.
+/// </summary>
+/// <remarks>
+/// Nothing here writes a trip or a station visit itself. Trips go through
+/// <see cref="IRouteInstanceService"/> — the path <c>PUT api/routes/instances</c> takes — and visits
+/// through <see cref="IStationVisitService"/>, so the app's rules cannot be bypassed from here.
+/// </remarks>
+public class AddTripChange(
+    OVDBDatabaseContext dbContext,
+    IRouteInstanceService routeInstances,
+    IStationVisitService stationVisits,
+    IStationTripMatcher matcher,
+    McpLookups lookups)
+{
+    public const string Kind = "add_trip";
+
+    // ---- prepare ---------------------------------------------------------------------------------
+
+    public async Task<(AddTripRequest Request, ChangePreview Preview)> PrepareAsync(
+        int userId, int routeId, string? date, string? startTime, string? endTime, string? scheduledStartTime, string? scheduledEndTime,
+        IReadOnlyList<TripPropertyInput>? properties, IReadOnlyList<int>? extraMaps, DateTime today, CancellationToken cancellationToken)
+    {
+        var dutch = await lookups.PrefersDutchAsync(userId, cancellationToken);
+        var route = await dbContext.Routes.AsNoTracking()
+            .Where(r => r.RouteId == routeId && r.RouteMaps.Any(rm => rm.Map.UserId == userId))
+            .Select(r => new { r.Name, r.NameNL, r.From, r.To, r.LineNumber, Type = r.RouteType!.Name, TypeNL = r.RouteType.NameNL })
+            .SingleOrDefaultAsync(cancellationToken)
+            ?? throw new McpException($"Route {routeId} is not one of the user's routes. Use resolve with kind 'route' to find it; a line they have never ridden has to be imported in the app first.");
+
+        var day = TripQueryService.ParseDay(date, "date")
+            ?? throw new McpException("A trip needs a date (YYYY-MM-DD): the day it was ridden.");
+        var start = ParseTime(startTime, day, "start_time");
+        var end = ParseTime(endTime, day, "end_time");
+        var scheduledStart = ParseTime(scheduledStartTime, day, "scheduled_start_time");
+        var scheduledEnd = ParseTime(scheduledEndTime, day, "scheduled_end_time");
+
+        var warnings = new List<string>();
+        // A bare clock time is on the trip's own day; an arrival "before" the departure is the next morning.
+        if (start.HasValue && end.HasValue && end < start && IsClockOnly(endTime))
+        {
+            end = end.Value.AddDays(1);
+            warnings.Add($"The arrival ({end:HH:mm}) is before the departure, so it is taken as the next day ({McpLookups.Day(end.Value)}).");
+        }
+        if (scheduledStart.HasValue && scheduledEnd.HasValue && scheduledEnd < scheduledStart && IsClockOnly(scheduledEndTime))
+        {
+            scheduledEnd = scheduledEnd.Value.AddDays(1);
+        }
+        if (start.HasValue && end.HasValue && end < start)
+        {
+            throw new McpException($"end_time ({McpLookups.LocalTime(end)}) is before start_time ({McpLookups.LocalTime(start)}).");
+        }
+        if (start.HasValue && end.HasValue && end - start > TimeSpan.FromHours(48))
+        {
+            throw new McpException("The trip would last more than two days: check the times.");
+        }
+        if (start.HasValue && Math.Abs((start.Value.Date - day).TotalDays) > 1)
+        {
+            warnings.Add($"start_time is on {McpLookups.Day(start.Value)}, the trip's date is {McpLookups.Day(day)}.");
+        }
+        if (day > today.AddDays(1))
+        {
+            warnings.Add($"{McpLookups.Day(day)} is in the future. OVDB records rides that happened.");
+        }
+        if (day.Year < 1900)
+        {
+            throw new McpException($"{McpLookups.Day(day)} is not a plausible date for a trip.");
+        }
+
+        var cleanProperties = (properties ?? [])
+            .Select(p => new TripPropertyInput { Key = (p.Key ?? "").Trim(), Value = string.IsNullOrWhiteSpace(p.Value) ? null : p.Value.Trim(), Bool = p.Bool })
+            .ToList();
+        if (cleanProperties.Any(p => p.Key.Length == 0))
+        {
+            throw new McpException("Every property needs a key. resolve with kind 'property' lists the keys the user already uses.");
+        }
+        if (cleanProperties.Any(p => p.Value == null && p.Bool == null))
+        {
+            throw new McpException("Every property needs a value (text) or a bool (yes/no).");
+        }
+
+        var requestedMaps = (extraMaps ?? []).Distinct().ToList();
+        var ownMaps = await dbContext.Maps.AsNoTracking()
+            .Where(m => m.UserId == userId && requestedMaps.Contains(m.MapId))
+            .Select(m => new { m.MapId, m.Name })
+            .ToListAsync(cancellationToken);
+        var foreign = requestedMaps.Except(ownMaps.Select(m => m.MapId)).ToList();
+        if (foreign.Count > 0)
+        {
+            throw new McpException($"Not maps of this user: {string.Join(", ", foreign)}. get_profile lists their maps.");
+        }
+
+        var request = new AddTripRequest
+        {
+            RouteId = routeId,
+            Date = day,
+            Start = start,
+            End = end,
+            ScheduledStart = scheduledStart,
+            ScheduledEnd = scheduledEnd,
+            Properties = cleanProperties,
+            ExtraMaps = requestedMaps
+        };
+        if (await routeInstances.ValidateAsync(userId, ToUpdate(request), cancellationToken) != RouteInstanceSaveStatus.Saved)
+        {
+            throw new McpException($"Route {routeId} cannot take a trip from this user.");
+        }
+
+        warnings.AddRange(await DuplicateWarningsAsync(userId, request, dutch, cancellationToken));
+        var proposals = await ProposeStationsAsync(userId, request, cancellationToken);
+        request.ProposedStations = proposals.Select(p => p.StationId).ToList();
+
+        var routeName = McpLookups.Pick(dutch, route.Name, route.NameNL);
+        var diff = new Dictionary<string, string>
+        {
+            ["route"] = $"{routeName} (route {routeId})",
+            ["date"] = McpLookups.Day(day)
+        };
+        void Add(string key, string? value)
+        {
+            if (!string.IsNullOrWhiteSpace(value))
+            {
+                diff[key] = value;
+            }
+        }
+        Add("ends", string.IsNullOrWhiteSpace(route.From) && string.IsNullOrWhiteSpace(route.To) ? null : $"{route.From} – {route.To}");
+        Add("line_number", route.LineNumber);
+        Add("type", McpLookups.Pick(dutch, route.Type, route.TypeNL));
+        Add("start", McpLookups.LocalTime(start));
+        Add("end", McpLookups.LocalTime(end));
+        Add("scheduled_start", McpLookups.LocalTime(scheduledStart));
+        Add("scheduled_end", McpLookups.LocalTime(scheduledEnd));
+        Add("properties", cleanProperties.Count == 0 ? null : string.Join("; ", cleanProperties.Select(p => p.Value != null ? $"{p.Key}: {p.Value}" : $"{p.Key}: {(p.Bool == true ? "yes" : "no")}")));
+        Add("also_on_maps", ownMaps.Count == 0 ? null : string.Join(", ", ownMaps.Select(m => m.Name)));
+
+        var times = start.HasValue ? $", {start:HH:mm}" + (end.HasValue ? $"–{end:HH:mm}" : "") : "";
+        var preview = new ChangePreview
+        {
+            Summary = $"Add a trip on {routeName} on {McpLookups.Day(day)}{times}.",
+            Diff = diff,
+            Warnings = warnings.Count > 0 ? warnings : null,
+            StationVisits = proposals.Count > 0 ? proposals : null,
+            Undo = "Can be undone for 7 days: the trip is deleted and any station visit it marked is put back as it was. " +
+                   "Undo refuses once the trip or one of those visits has been edited in the app."
+        };
+        return (request, preview);
+    }
+
+    /// <summary>The things that usually mean this ride is already in OVDB, or about to be.</summary>
+    private async Task<List<string>> DuplicateWarningsAsync(int userId, AddTripRequest request, bool dutch, CancellationToken cancellationToken)
+    {
+        var warnings = new List<string>();
+        var nextDay = request.Date.AddDays(1);
+        var sameDay = await dbContext.RouteInstances.AsNoTracking()
+            .Where(ri => ri.Route.RouteMaps.Any(rm => rm.Map.UserId == userId))
+            .Where(ri => ri.Date >= request.Date && ri.Date < nextDay)
+            .Select(ri => new { ri.RouteInstanceId, ri.RouteId, ri.StartTime, ri.EndTime, ri.Route.Name, ri.Route.NameNL, ri.TrawellingStatusId, ri.TrawellingStatusUuid })
+            .ToListAsync(cancellationToken);
+
+        var sameRoute = sameDay.Where(t => t.RouteId == request.RouteId).ToList();
+        if (sameRoute.Count > 0)
+        {
+            var listed = string.Join(", ", sameRoute.Select(t => $"trip {t.RouteInstanceId}" + (t.StartTime.HasValue ? $" at {t.StartTime:HH:mm}" : "")));
+            warnings.Add($"This route already has {(sameRoute.Count == 1 ? "a trip" : sameRoute.Count + " trips")} on {McpLookups.Day(request.Date)} ({listed}). Adding another is right only for a second ride that day.");
+        }
+
+        if (request.Start.HasValue && request.End.HasValue)
+        {
+            var overlapping = sameDay
+                .Where(t => t.RouteId != request.RouteId && t.StartTime.HasValue && t.EndTime.HasValue)
+                .Where(t => t.StartTime < request.End && request.Start < t.EndTime)
+                .ToList();
+            foreach (var other in overlapping)
+            {
+                var imported = other.TrawellingStatusId != null || other.TrawellingStatusUuid != null ? ", imported from Träwelling" : "";
+                warnings.Add(
+                    $"Trip {other.RouteInstanceId} on {McpLookups.Pick(dutch, other.Name, other.NameNL)} ({other.StartTime:HH:mm}–{other.EndTime:HH:mm}{imported}) is at the same time: " +
+                    "the same ride may already be recorded, on another route or in legs.");
+            }
+        }
+
+        // Stored departures are UTC and the trip's date is a local day, so look a little either side.
+        var from = request.Date.AddHours(-14);
+        var until = nextDay.AddHours(14);
+        var waiting = await dbContext.TrawellingInboxStatuses.AsNoTracking()
+            .CountAsync(s => s.UserId == userId && s.State == TrawellingInboxState.Pending && s.DepartureAt >= from && s.DepartureAt < until, cancellationToken);
+        if (waiting > 0)
+        {
+            warnings.Add(
+                $"{(waiting == 1 ? "A Träwelling check-in" : waiting + " Träwelling check-ins")} from around this day " +
+                $"{(waiting == 1 ? "is" : "are")} waiting in the inbox (traewelling_inbox lists them). If this is the same ride, importing the check-in " +
+                "in the app is better than adding a trip by hand: it brings the real times.");
+        }
+        return warnings;
+    }
+
+    /// <summary>
+    /// The route's two ends, where the user must have been on the platform. Stations the line only
+    /// passes are never proposed: nothing says the train stopped there.
+    /// </summary>
+    private async Task<List<StationProposal>> ProposeStationsAsync(int userId, AddTripRequest request, CancellationToken cancellationToken)
+    {
+        var ends = (await matcher.FindStationsForRouteAsync(userId, request.RouteId, cancellationToken))
+            .Where(candidate => candidate.Evidence == VisitEvidence.RouteEndpoint)
+            .ToList();
+        if (ends.Count == 0)
+        {
+            return [];
+        }
+        var ids = ends.Select(e => e.StationId).ToList();
+        var visits = await dbContext.StationVisits.AsNoTracking()
+            .Where(v => v.UserId == userId && ids.Contains(v.StationId))
+            .ToDictionaryAsync(v => v.StationId, cancellationToken);
+
+        var proposals = new List<StationProposal>();
+        foreach (var end in ends)
+        {
+            if (!visits.TryGetValue(end.StationId, out var visit))
+            {
+                proposals.Add(new StationProposal
+                {
+                    StationId = end.StationId,
+                    Name = end.StationName,
+                    Effect = "new",
+                    Why = "The route starts or ends here and the station is not marked visited."
+                });
+            }
+            else if (!visit.FirstEntryExitDate.HasValue || request.Date < visit.FirstEntryExitDate)
+            {
+                proposals.Add(new StationProposal
+                {
+                    StationId = end.StationId,
+                    Name = end.StationName,
+                    Effect = "earlier_first_date",
+                    Why = visit.FirstEntryExitDate.HasValue
+                        ? $"Already marked got on/off since {McpLookups.Day(visit.FirstEntryExitDate)}; this trip is earlier and would become the first."
+                        : "Already marked, but not as got on/off; this trip would set that, dated from the trip."
+                });
+            }
+        }
+        return proposals;
+    }
+
+    // ---- apply -----------------------------------------------------------------------------------
+
+    /// <summary>Saves the trip and marks the chosen stations. The caller owns the transaction.</summary>
+    /// <exception cref="McpException">The data moved on since the change was prepared.</exception>
+    public async Task<AddTripResult> ApplyAsync(int userId, AddTripRequest request, IReadOnlyCollection<int> markStations, CancellationToken cancellationToken)
+    {
+        var update = ToUpdate(request);
+        // Checked again: the route or a map may have gone since the preview was made.
+        var ownMaps = await routeInstances.OwnMapIdsAsync(userId, request.ExtraMaps, cancellationToken);
+        if (ownMaps.Count != request.ExtraMaps.Count)
+        {
+            throw new McpException("One of the maps this trip was to go on no longer exists. Prepare the change again.");
+        }
+
+        var saved = await routeInstances.SaveAsync(userId, update, cancellationToken);
+        if (saved.Status != RouteInstanceSaveStatus.Saved || saved.Instance == null)
+        {
+            throw new McpException($"Route {request.RouteId} is no longer one of the user's routes. Nothing was added.");
+        }
+        var tripId = saved.Instance.RouteInstanceId;
+
+        var result = new AddTripResult { TripId = tripId, TripSnapshot = await SnapshotAsync(tripId, cancellationToken) ?? "" };
+        if (markStations.Count > 0)
+        {
+            var names = await dbContext.Stations.AsNoTracking()
+                .Where(s => markStations.Contains(s.Id))
+                .ToDictionaryAsync(s => s.Id, s => s.Name, cancellationToken);
+            foreach (var stationId in markStations)
+            {
+                var existing = await stationVisits.GetAsync(userId, stationId, cancellationToken);
+                var before = existing == null ? null : VisitState.Of(existing);
+                var marked = await stationVisits.MarkFromTripAsync(userId, stationId, StationVisitLevel.EntryExit, tripId, StationVisitSource.Assistant, cancellationToken);
+                result.Visits.Add(new VisitTouched
+                {
+                    StationId = stationId,
+                    StationName = names.GetValueOrDefault(stationId, ""),
+                    WasNew = before == null,
+                    Before = before,
+                    After = VisitState.Of(marked)
+                });
+            }
+        }
+        return result;
+    }
+
+    // ---- undo ------------------------------------------------------------------------------------
+
+    /// <summary>Why this change can no longer be undone, or null when it can.</summary>
+    public async Task<string?> UndoRefusalAsync(int userId, AddTripResult result, CancellationToken cancellationToken)
+    {
+        var snapshot = await SnapshotAsync(result.TripId, cancellationToken);
+        if (snapshot == null)
+        {
+            return $"Trip {result.TripId} no longer exists: it was deleted in the app, so there is nothing left to undo.";
+        }
+        if (snapshot != result.TripSnapshot)
+        {
+            return $"Trip {result.TripId} was edited after it was added (its date, times, properties or maps differ). Undo would throw that edit away; delete the trip in the app if it should go.";
+        }
+
+        var touched = result.Visits.Select(v => v.StationId).ToList();
+        foreach (var visit in result.Visits)
+        {
+            var current = await stationVisits.GetAsync(userId, visit.StationId, cancellationToken);
+            if (current == null)
+            {
+                // Removed in the app since: nothing of ours left to take back there.
+                continue;
+            }
+            if (!VisitState.Of(current).SameAs(visit.After))
+            {
+                return $"The station visit for {visit.StationName} was changed after this trip marked it. Undo would overwrite that change.";
+            }
+        }
+
+        var datedSince = await dbContext.StationVisits.AsNoTracking()
+            .Where(v => v.UserId == userId && !touched.Contains(v.StationId))
+            .Where(v => v.FirstStoppedRouteInstanceId == result.TripId || v.FirstEntryExitRouteInstanceId == result.TripId)
+            .Select(v => v.Station.Name)
+            .ToListAsync(cancellationToken);
+        if (datedSince.Count > 0)
+        {
+            return $"A station visit was dated from this trip in the app since ({string.Join(", ", datedSince)}). Deleting the trip would silently take that date's source away.";
+        }
+        return null;
+    }
+
+    /// <summary>Puts the visits back and deletes the trip. Call only after <see cref="UndoRefusalAsync"/> said it may; the caller owns the transaction.</summary>
+    public async Task UndoAsync(int userId, AddTripResult result, CancellationToken cancellationToken)
+    {
+        foreach (var visit in result.Visits)
+        {
+            var current = await stationVisits.GetAsync(userId, visit.StationId, cancellationToken);
+            if (current == null)
+            {
+                continue;
+            }
+            if (visit.WasNew || visit.Before == null)
+            {
+                await stationVisits.UnmarkAsync(userId, visit.StationId, cancellationToken);
+                continue;
+            }
+            var before = visit.Before;
+            await stationVisits.SetDatesAsync(userId, visit.StationId, new StationVisitDates
+            {
+                FirstStoppedDate = before.FirstStoppedDate,
+                FirstStoppedRouteInstanceId = await StillThereAsync(userId, before.FirstStoppedTripId, cancellationToken),
+                FirstEntryExitDate = before.FirstEntryExitDate,
+                FirstEntryExitRouteInstanceId = await StillThereAsync(userId, before.FirstEntryExitTripId, cancellationToken)
+            }, cancellationToken);
+            // Setting dates takes a visit out of "cannot remember"; it was there before, so back it goes.
+            if (before.DatingSkipped)
+            {
+                await stationVisits.SkipDatingAsync(userId, visit.StationId, cancellationToken);
+            }
+        }
+        await routeInstances.DeleteAsync(userId, result.TripId, cancellationToken);
+    }
+
+    /// <summary>A trip id only if that trip is still the user's: a visit's date survives its trip, the link does not.</summary>
+    private async Task<int?> StillThereAsync(int userId, int? tripId, CancellationToken cancellationToken) =>
+        tripId is { } id && await dbContext.RouteInstances.AsNoTracking()
+            .AnyAsync(ri => ri.RouteInstanceId == id && ri.Route.RouteMaps.Any(rm => rm.Map.UserId == userId), cancellationToken)
+            ? id
+            : null;
+
+    // ---- shared ----------------------------------------------------------------------------------
+
+    private static RouteInstanceUpdate ToUpdate(AddTripRequest request) => new()
+    {
+        RouteId = request.RouteId,
+        Date = request.Date,
+        StartTime = request.Start,
+        EndTime = request.End,
+        ScheduledStartTime = request.ScheduledStart,
+        ScheduledEndTime = request.ScheduledEnd,
+        RouteInstanceProperties = request.Properties
+            .Select(p => new RouteInstancePropertyUpdate { Key = p.Key, Value = p.Value, Bool = p.Bool })
+            .ToList(),
+        RouteInstanceMaps = request.ExtraMaps.Select(id => new RouteInstanceMap { MapId = id }).ToList()
+    };
+
+    /// <summary>Everything about a trip the user can edit, as one comparable string; null when the trip is gone.</summary>
+    private async Task<string?> SnapshotAsync(int tripId, CancellationToken cancellationToken)
+    {
+        var trip = await dbContext.RouteInstances.AsNoTracking()
+            .Where(ri => ri.RouteInstanceId == tripId)
+            .Select(ri => new { ri.RouteId, ri.Date, ri.StartTime, ri.EndTime, ri.ScheduledStartTime, ri.ScheduledEndTime })
+            .SingleOrDefaultAsync(cancellationToken);
+        if (trip == null)
+        {
+            return null;
+        }
+        var properties = await dbContext.RouteInstanceProperties.AsNoTracking()
+            .Where(p => p.RouteInstanceId == tripId)
+            .Select(p => new { p.Key, p.Value, p.Bool })
+            .ToListAsync(cancellationToken);
+        var maps = await dbContext.Set<RouteInstanceMap>().AsNoTracking()
+            .Where(m => m.RouteInstanceId == tripId)
+            .Select(m => m.MapId)
+            .ToListAsync(cancellationToken);
+        return JsonSerializer.Serialize(new
+        {
+            trip.RouteId,
+            trip.Date,
+            trip.StartTime,
+            trip.EndTime,
+            trip.ScheduledStartTime,
+            trip.ScheduledEndTime,
+            Properties = properties.OrderBy(p => p.Key, StringComparer.Ordinal).ThenBy(p => p.Value, StringComparer.Ordinal).ToList(),
+            Maps = maps.Order().ToList()
+        });
+    }
+
+    private static bool IsClockOnly(string? value) => value != null && !value.Contains('T') && !value.Contains(' ');
+
+    private static readonly string[] ClockFormats = ["H:mm", "HH:mm"];
+    private static readonly string[] FullFormats = ["yyyy-MM-dd'T'HH:mm", "yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd HH:mm"];
+
+    /// <summary>A clock time on the trip's day ("14:02") or a full local time ("2025-05-03T14:02"). No time zones: clock-face time at the station.</summary>
+    private static DateTime? ParseTime(string? value, DateTime day, string field)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return null;
+        }
+        var text = value.Trim();
+        if (TimeOnly.TryParseExact(text, ClockFormats, CultureInfo.InvariantCulture, DateTimeStyles.None, out var clock))
+        {
+            return day.Date + clock.ToTimeSpan();
+        }
+        if (DateTime.TryParseExact(text, FullFormats, CultureInfo.InvariantCulture, DateTimeStyles.None, out var full))
+        {
+            return full;
+        }
+        throw new McpException($"'{field}' must be a clock time (HH:mm, on the trip's date) or YYYY-MM-DDTHH:mm, as the station clock showed it — no time zone; got '{value}'.");
+    }
+}

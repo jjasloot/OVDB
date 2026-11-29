@@ -1,0 +1,456 @@
+#nullable disable
+using System.Security.Claims;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
+using ModelContextProtocol;
+using ModelContextProtocol.Protocol;
+using Moq;
+using NetTopologySuite.Geometries;
+using OV_DB.Controllers;
+using OV_DB.Mcp;
+using OV_DB.Mcp.Changes;
+using OV_DB.Mcp.Tools;
+using OV_DB.Models;
+using OV_DB.Services;
+using OVDB_database.Database;
+using OVDB_database.Enums;
+using OVDB_database.Models;
+using static OV_DB.Tests.McpTestData;
+
+namespace OV_DB.Tests;
+
+/// <summary>
+/// Writes through the MCP server: nothing is saved before apply_change, what is saved goes through
+/// the app's own services, and an undo takes back exactly what the change did — or refuses.
+/// </summary>
+public class McpChangeTests
+{
+    private sealed record Rig(ChangeTools Tools, OVDBDatabaseContext Context, ManualClock Clock);
+
+    private static async Task<Rig> SetUpAsync()
+    {
+        var context = await SeedAsync();
+        var matcher = await MatcherAsync(context);
+        var timezone = Mock.Of<ITimezoneService>(t => t.CalculateDurationInHours(It.IsAny<DateTime>(), It.IsAny<DateTime>(), It.IsAny<LineString>()) == 0.75);
+        var clock = new ManualClock();
+        var lookups = Lookups(context);
+        var changes = new McpChangeService(context, clock);
+        var addTrip = new AddTripChange(context, new RouteInstanceService(context, timezone), new StationVisitService(context, timezone), matcher, lookups);
+        return new Rig(new ChangeTools(changes, addTrip, lookups), context, clock);
+    }
+
+    private static Task<PreparedChange> PrepareAsync(Rig rig, int route = ArnhemOberhausen, string date = "2026-01-10", string start = "10:31", string end = "11:15",
+        TripPropertyInput[] properties = null, int[] extraMaps = null, int user = Me) =>
+        rig.Tools.PrepareAddTrip(As(user), route, date, start, end, properties: properties, extra_maps: extraMaps);
+
+    private static Task<AppliedChange> ApplyAsync(Rig rig, string changeId, string stationVisits = null, int[] stationIds = null, int user = Me) =>
+        rig.Tools.ApplyChange(As(user), null, null, changeId, stationVisits, stationIds);
+
+    private static Task<int> TripsAsync(Rig rig) => rig.Context.RouteInstances.CountAsync();
+
+    // ---- prepare ---------------------------------------------------------------------------------
+
+    [Fact]
+    public async Task PreparingSavesNothingButTheChangeItself()
+    {
+        var rig = await SetUpAsync();
+        var before = await TripsAsync(rig);
+
+        var prepared = await PrepareAsync(rig, properties: [new TripPropertyInput { Key = "Materieel", Value = " ICE 3 " }, new TripPropertyInput { Key = "Raamplaats", Bool = true }]);
+
+        Assert.Equal(before, await TripsAsync(rig));
+        var stored = await rig.Context.McpChanges.SingleAsync();
+        Assert.Equal(prepared.ChangeId, stored.Id.ToString());
+        Assert.Equal(McpChangeStatus.Prepared, stored.Status);
+        Assert.Equal(Me, stored.UserId);
+        Assert.Equal("add_trip", prepared.Kind);
+        Assert.Equal("Add a trip on Arnhem – Oberhausen on 2026-01-10, 10:31–11:15.", prepared.Summary);
+        Assert.Equal("Arnhem – Oberhausen (route 4)", prepared.Details["route"]);
+        Assert.Equal("2026-01-10T10:31", prepared.Details["start"]);
+        Assert.Equal("Materieel: ICE 3; Raamplaats: yes", prepared.Details["properties"]);
+        Assert.Equal("2026-11-29T12:15Z", prepared.ExpiresAtUtc);
+        Assert.Contains("ask", prepared.Next);
+        Assert.Contains("7 days", prepared.Undo);
+    }
+
+    [Fact]
+    public async Task ARideThatLooksAlreadyRecordedIsWarnedAbout()
+    {
+        var rig = await SetUpAsync();
+        rig.Context.TrawellingInboxStatuses.Add(new TrawellingInboxStatus
+        {
+            UserId = Me, TrawellingStatusId = 333, PayloadJson = "{}", State = TrawellingInboxState.Pending,
+            DepartureAt = new DateTime(2025, 5, 3, 7, 30, 0), ReceivedAt = DateTime.UtcNow, LastEventAt = DateTime.UtcNow
+        });
+        await rig.Context.SaveChangesAsync();
+
+        // The same route already has a trip that day; another route has an imported trip at that hour;
+        // and a check-in from that day is still waiting in the inbox.
+        var sameRoute = await PrepareAsync(rig, ZutphenWinterswijk, "2025-05-03", "12:00", "12:40");
+        var sameTime = await PrepareAsync(rig, UtrechtArnhem, "2025-05-03", "09:55", "10:10");
+        var quietDay = await PrepareAsync(rig, UtrechtArnhem, "2022-02-02", "09:55", "10:10");
+
+        Assert.Contains(sameRoute.Warnings, w => w.Contains("already has a trip on 2025-05-03 (trip 4 at 10:31)"));
+        Assert.Contains(sameRoute.Warnings, w => w.Contains("Träwelling check-in") && w.Contains("waiting in the inbox"));
+        Assert.Contains(sameTime.Warnings, w => w.Contains("Trip 3 on Arnhem – Zutphen (09:51–10:20, imported from Träwelling)"));
+        // Trip 1 on the same route that day is the "already has a trip" case, not the "same time" one.
+        Assert.DoesNotContain(sameTime.Warnings, w => w.Contains("Trip 1 on"));
+        Assert.Null(quietDay.Warnings);
+    }
+
+    [Fact]
+    public async Task AFutureDateAndAnOvernightArrivalAreSaidOutLoud()
+    {
+        var rig = await SetUpAsync();
+
+        var future = await PrepareAsync(rig, date: "2027-03-01");
+        var overnight = await PrepareAsync(rig, date: "2026-01-10", start: "23:50", end: "00:20");
+
+        Assert.Contains(future.Warnings, w => w.Contains("in the future"));
+        Assert.Equal("2026-01-11T00:20", overnight.Details["end"]);
+        Assert.Contains(overnight.Warnings, w => w.Contains("next day (2026-01-11)"));
+    }
+
+    [Fact]
+    public async Task WhatCannotBeSavedIsRefusedBeforeAChangeExists()
+    {
+        var rig = await SetUpAsync();
+
+        var unknown = await Assert.ThrowsAsync<McpException>(() => PrepareAsync(rig, route: 424242));
+        // Someone else's route is reported exactly like one that does not exist.
+        var theirs = await Assert.ThrowsAsync<McpException>(() => PrepareAsync(rig, route: TheirRoute));
+        var date = await Assert.ThrowsAsync<McpException>(() => PrepareAsync(rig, date: "last Saturday"));
+        var time = await Assert.ThrowsAsync<McpException>(() => PrepareAsync(rig, start: "half past ten"));
+        var backwards = await Assert.ThrowsAsync<McpException>(() => PrepareAsync(rig, start: "2026-01-10T10:00", end: "2026-01-10T09:00"));
+        var map = await Assert.ThrowsAsync<McpException>(() => PrepareAsync(rig, extraMaps: [TramMap, TheirMap]));
+        var property = await Assert.ThrowsAsync<McpException>(() => PrepareAsync(rig, properties: [new TripPropertyInput { Key = "Materieel" }]));
+
+        Assert.Contains("not one of the user's routes", unknown.Message);
+        Assert.Equal(unknown.Message.Replace("424242", "9"), theirs.Message);
+        Assert.Contains("YYYY-MM-DD", date.Message);
+        Assert.Contains("clock time", time.Message);
+        Assert.Contains("before start_time", backwards.Message);
+        Assert.Contains($"Not maps of this user: {TheirMap}", map.Message);
+        Assert.Contains("value (text) or a bool", property.Message);
+        Assert.Empty(rig.Context.McpChanges);
+    }
+
+    [Fact]
+    public async Task OnlyTheRoutesEndsAreProposedAsVisits_AndOnlyWhereThatAddsSomething()
+    {
+        var rig = await SetUpAsync();
+
+        // Arnhem is marked got on/off since 2024; Oberhausen is not marked at all.
+        var later = await PrepareAsync(rig, ArnhemOberhausen, "2026-01-10");
+        var earlier = await PrepareAsync(rig, ArnhemOberhausen, "2020-01-10");
+        // Utrecht Centraal is marked without any date; the tram's other end is no station.
+        var tram = await PrepareAsync(rig, UtrechtTram, "2026-01-10");
+        // Dieren lies on Arnhem–Zutphen; a line passing a station is never a reason to mark it.
+        var through = await PrepareAsync(rig, ArnhemZutphen, "2020-01-10");
+
+        var onlyOberhausen = Assert.Single(later.StationVisits);
+        Assert.Equal("Oberhausen Hbf", onlyOberhausen.Name);
+        Assert.Equal("new", onlyOberhausen.Effect);
+        Assert.Equal("got_on_off", onlyOberhausen.Level);
+        Assert.Equal(["earlier_first_date", "new"], earlier.StationVisits.OrderBy(s => s.Name).Select(s => s.Effect));
+        Assert.Contains("2024-03-10", earlier.StationVisits.Single(s => s.StationId == Arnhem).Why);
+        Assert.Equal("earlier_first_date", Assert.Single(tram.StationVisits).Effect);
+        Assert.Equal(["Arnhem Centraal", "Zutphen"], through.StationVisits.Select(s => s.Name).Order());
+        Assert.DoesNotContain(through.StationVisits, s => s.StationId == Dieren);
+    }
+
+    // ---- apply -----------------------------------------------------------------------------------
+
+    [Fact]
+    public async Task ApplyingSavesTheTripAsTheAppWould_AndMarksNoStationUnasked()
+    {
+        var rig = await SetUpAsync();
+        var prepared = await PrepareAsync(rig, extraMaps: [TramMap], properties: [new TripPropertyInput { Key = "Materieel", Value = "ICE 3" }]);
+        var visitsBefore = await rig.Context.StationVisits.CountAsync();
+
+        var applied = await ApplyAsync(rig, prepared.ChangeId);
+
+        var trip = await rig.Context.RouteInstances
+            .Include(ri => ri.RouteInstanceProperties).Include(ri => ri.RouteInstanceMaps)
+            .SingleAsync(ri => ri.RouteInstanceId == applied.TripId);
+        Assert.Equal("applied", applied.Status);
+        Assert.Equal(ArnhemOberhausen, trip.RouteId);
+        Assert.Equal(new DateTime(2026, 1, 10), trip.Date);
+        Assert.Equal(new DateTime(2026, 1, 10, 10, 31, 0), trip.StartTime);
+        Assert.Equal(new DateTime(2026, 1, 10, 11, 15, 0), trip.EndTime);
+        // The duration comes from the app's own calculation, not from subtracting clock times here.
+        Assert.Equal(0.75, trip.DurationHours);
+        Assert.Equal("ICE 3", Assert.Single(trip.RouteInstanceProperties).Value);
+        Assert.Equal(TramMap, Assert.Single(trip.RouteInstanceMaps).MapId);
+        Assert.Equal(visitsBefore, await rig.Context.StationVisits.CountAsync());
+        Assert.Null(applied.StationsMarked);
+        Assert.Equal("https://ovdb.example/admin/routes/instances/4", applied.Link);
+        Assert.Contains("not asked", applied.Confirmation);
+        Assert.Equal("2026-12-06T12:00Z", applied.UndoUntilUtc);
+
+        var stored = await rig.Context.McpChanges.SingleAsync();
+        Assert.Equal(McpChangeStatus.Applied, stored.Status);
+        Assert.Contains($"\"TripId\":{applied.TripId}", stored.Result);
+    }
+
+    [Fact]
+    public async Task AChangeIsAppliedOnce_InTime_AndOnlyByItsOwner()
+    {
+        var rig = await SetUpAsync();
+        var first = await PrepareAsync(rig);
+        var late = await PrepareAsync(rig, date: "2026-01-11");
+        await ApplyAsync(rig, first.ChangeId);
+        var trips = await TripsAsync(rig);
+
+        var again = await Assert.ThrowsAsync<McpException>(() => ApplyAsync(rig, first.ChangeId));
+        var theirs = await Assert.ThrowsAsync<McpException>(() => ApplyAsync(rig, late.ChangeId, user: Someone));
+        var nonsense = await Assert.ThrowsAsync<McpException>(() => ApplyAsync(rig, "not-an-id"));
+        rig.Clock.Now += TimeSpan.FromMinutes(16);
+        var expired = await Assert.ThrowsAsync<McpException>(() => ApplyAsync(rig, late.ChangeId));
+
+        Assert.Contains("already applied", again.Message);
+        Assert.Contains("There is no change", theirs.Message);
+        Assert.Contains("There is no change", nonsense.Message);
+        Assert.Contains("expired", expired.Message);
+        Assert.Equal(trips, await TripsAsync(rig));
+    }
+
+    [Fact]
+    public async Task StationsAreMarkedOnlyWhenTold_ThroughTheVisitService_DatedFromTheTrip()
+    {
+        var rig = await SetUpAsync();
+        var prepared = await PrepareAsync(rig, ArnhemOberhausen, "2020-01-10");
+
+        var notProposed = await Assert.ThrowsAsync<McpException>(() => ApplyAsync(rig, prepared.ChangeId, stationIds: [Dieren]));
+        var nothingSaved = await TripsAsync(rig);
+        var applied = await ApplyAsync(rig, prepared.ChangeId, stationVisits: "all");
+
+        Assert.Contains("Not among the stations this change proposed: 6", notProposed.Message);
+        Assert.Equal(9, nothingSaved);
+        Assert.Equal(["Arnhem Centraal", "Oberhausen Hbf"], applied.StationsMarked.Order());
+        var oberhausen = await rig.Context.StationVisits.SingleAsync(v => v.UserId == Me && v.StationId == 7);
+        Assert.Equal(StationVisitSource.Assistant, oberhausen.Source);
+        Assert.Equal(new DateTime(2020, 1, 10), oberhausen.FirstEntryExitDate);
+        Assert.Equal(applied.TripId, oberhausen.FirstEntryExitRouteInstanceId);
+        // Arnhem was already marked from a 2024 trip; the 2020 ride becomes its first.
+        var arnhem = await rig.Context.StationVisits.SingleAsync(v => v.UserId == Me && v.StationId == Arnhem);
+        Assert.Equal(new DateTime(2020, 1, 10), arnhem.FirstEntryExitDate);
+        Assert.Equal(applied.TripId, arnhem.FirstStoppedRouteInstanceId);
+    }
+
+    [Fact]
+    public async Task IfTheRouteWentAwaySincePreparing_NothingIsAdded()
+    {
+        var rig = await SetUpAsync();
+        var prepared = await PrepareAsync(rig);
+        rig.Context.RoutesMaps.RemoveRange(rig.Context.RoutesMaps.Where(rm => rm.RouteId == ArnhemOberhausen));
+        await rig.Context.SaveChangesAsync();
+        var trips = await TripsAsync(rig);
+
+        var gone = await Assert.ThrowsAsync<McpException>(() => ApplyAsync(rig, prepared.ChangeId));
+
+        Assert.Contains("no longer one of the user's routes", gone.Message);
+        Assert.Equal(trips, await TripsAsync(rig));
+        Assert.Equal(McpChangeStatus.Prepared, (await rig.Context.McpChanges.SingleAsync()).Status);
+    }
+
+    // ---- undo ------------------------------------------------------------------------------------
+
+    [Fact]
+    public async Task UndoDeletesTheTripAndPutsEveryVisitBackAsItWas()
+    {
+        var rig = await SetUpAsync();
+        var prepared = await PrepareAsync(rig, ArnhemOberhausen, "2020-01-10");
+        var applied = await ApplyAsync(rig, prepared.ChangeId, stationVisits: "all");
+
+        var undone = await rig.Tools.UndoChange(As(Me), prepared.ChangeId);
+
+        Assert.Equal("undone", undone.Status);
+        Assert.Contains($"Trip {applied.TripId} was deleted. 2 station visits put back", undone.Message);
+        Assert.False(await rig.Context.RouteInstances.AnyAsync(ri => ri.RouteInstanceId == applied.TripId));
+        // Oberhausen had no visit before: it has none again.
+        Assert.False(await rig.Context.StationVisits.AnyAsync(v => v.UserId == Me && v.StationId == 7));
+        // Arnhem is back to the 2024 trip it was dated from.
+        var arnhem = await rig.Context.StationVisits.AsNoTracking().SingleAsync(v => v.UserId == Me && v.StationId == Arnhem);
+        Assert.Equal(new DateTime(2024, 3, 10), arnhem.FirstEntryExitDate);
+        Assert.Equal(2, arnhem.FirstEntryExitRouteInstanceId);
+        Assert.Equal(new DateTime(2024, 3, 10), arnhem.FirstStoppedDate);
+        Assert.Equal(2, arnhem.FirstStoppedRouteInstanceId);
+        Assert.Equal(McpChangeStatus.Undone, (await rig.Context.McpChanges.AsNoTracking().SingleAsync()).Status);
+
+        var twice = await Assert.ThrowsAsync<McpException>(() => rig.Tools.UndoChange(As(Me), prepared.ChangeId));
+        Assert.Contains("already undone", twice.Message);
+    }
+
+    [Fact]
+    public async Task UndoRefusesWhenTheTripWasEditedSince()
+    {
+        var rig = await SetUpAsync();
+        var prepared = await PrepareAsync(rig);
+        var applied = await ApplyAsync(rig, prepared.ChangeId);
+        var trip = await rig.Context.RouteInstances.SingleAsync(ri => ri.RouteInstanceId == applied.TripId);
+        trip.EndTime = trip.EndTime.Value.AddMinutes(5);
+        await rig.Context.SaveChangesAsync();
+
+        var refused = await Assert.ThrowsAsync<McpException>(() => rig.Tools.UndoChange(As(Me), prepared.ChangeId));
+
+        Assert.Contains("was edited after it was added", refused.Message);
+        Assert.True(await rig.Context.RouteInstances.AnyAsync(ri => ri.RouteInstanceId == applied.TripId));
+        Assert.Equal(McpChangeStatus.Applied, (await rig.Context.McpChanges.SingleAsync()).Status);
+    }
+
+    [Fact]
+    public async Task UndoRefusesWhenAVisitItMarkedWasChanged_OrAnotherWasDatedFromTheTrip()
+    {
+        var rig = await SetUpAsync();
+        var timezone = Mock.Of<ITimezoneService>();
+        var visits = new StationVisitService(rig.Context, timezone);
+
+        var first = await PrepareAsync(rig, ArnhemOberhausen, "2020-01-10");
+        var firstApplied = await ApplyAsync(rig, first.ChangeId, stationIds: [7]);
+        // The user corrects the visit in the app afterwards.
+        await visits.SetDatesAsync(Me, 7, new StationVisitDates { FirstEntryExitDate = new DateTime(2019, 6, 1) });
+        var changed = await Assert.ThrowsAsync<McpException>(() => rig.Tools.UndoChange(As(Me), first.ChangeId));
+
+        var second = await PrepareAsync(rig, ArnhemZutphen, "2021-04-04");
+        var secondApplied = await ApplyAsync(rig, second.ChangeId);
+        // In the app, the user dates Dieren from the trip the assistant added.
+        await visits.MarkFromTripAsync(Me, Dieren, StationVisitLevel.Stopped, secondApplied.TripId.Value, StationVisitSource.Backfill);
+        var dated = await Assert.ThrowsAsync<McpException>(() => rig.Tools.UndoChange(As(Me), second.ChangeId));
+
+        Assert.Contains("station visit for Oberhausen Hbf was changed", changed.Message);
+        Assert.Contains("dated from this trip in the app since (Dieren)", dated.Message);
+        Assert.True(await rig.Context.RouteInstances.AnyAsync(ri => ri.RouteInstanceId == firstApplied.TripId));
+        Assert.True(await rig.Context.RouteInstances.AnyAsync(ri => ri.RouteInstanceId == secondApplied.TripId));
+    }
+
+    [Fact]
+    public async Task UndoHasAWindow_AndNeedsSomethingToUndo()
+    {
+        var rig = await SetUpAsync();
+        var neverApplied = await PrepareAsync(rig);
+        var deleted = await PrepareAsync(rig, date: "2026-01-11");
+        var old = await PrepareAsync(rig, date: "2026-01-12");
+        var deletedTrip = await ApplyAsync(rig, deleted.ChangeId);
+        await ApplyAsync(rig, old.ChangeId);
+        rig.Context.RouteInstances.Remove(await rig.Context.RouteInstances.SingleAsync(ri => ri.RouteInstanceId == deletedTrip.TripId));
+        await rig.Context.SaveChangesAsync();
+
+        var prepared = await Assert.ThrowsAsync<McpException>(() => rig.Tools.UndoChange(As(Me), neverApplied.ChangeId));
+        var gone = await Assert.ThrowsAsync<McpException>(() => rig.Tools.UndoChange(As(Me), deleted.ChangeId));
+        var theirs = await Assert.ThrowsAsync<McpException>(() => rig.Tools.UndoChange(As(Someone), old.ChangeId));
+        rig.Clock.Now += TimeSpan.FromDays(8);
+        var tooLate = await Assert.ThrowsAsync<McpException>(() => rig.Tools.UndoChange(As(Me), old.ChangeId));
+
+        Assert.Contains("never applied", prepared.Message);
+        Assert.Contains("no longer exists", gone.Message);
+        Assert.Contains("There is no change", theirs.Message);
+        Assert.Contains("more than 7 days ago", tooLate.Message);
+    }
+
+    // ---- the log ---------------------------------------------------------------------------------
+
+    [Fact]
+    public async Task TheLogShowsWhereEachChangeStands_ToItsOwnerOnly()
+    {
+        var rig = await SetUpAsync();
+        var undone = await PrepareAsync(rig, date: "2026-01-10");
+        await ApplyAsync(rig, undone.ChangeId);
+        await rig.Tools.UndoChange(As(Me), undone.ChangeId);
+        rig.Clock.Now += TimeSpan.FromMinutes(1);
+        var applied = await PrepareAsync(rig, date: "2026-01-11");
+        await ApplyAsync(rig, applied.ChangeId);
+        rig.Clock.Now += TimeSpan.FromMinutes(1);
+        var waiting = await PrepareAsync(rig, date: "2026-01-12");
+        rig.Clock.Now += TimeSpan.FromMinutes(14);
+        await PrepareAsync(rig, date: "2026-01-13");
+        rig.Clock.Now += TimeSpan.FromMinutes(2);
+
+        var mine = await rig.Tools.ListChanges(As(Me));
+        var theirs = await rig.Tools.ListChanges(As(Someone));
+
+        Assert.Equal(["prepared", "expired", "applied", "undone"], mine.Changes.Select(c => c.Status));
+        Assert.Equal(waiting.ChangeId, mine.Changes[1].ChangeId);
+        Assert.Equal("Add a trip on Arnhem – Oberhausen on 2026-01-11, 10:31–11:15.", mine.Changes[2].Summary);
+        Assert.NotNull(mine.Changes[2].CanUndoUntilUtc);
+        Assert.Null(mine.Changes[3].CanUndoUntilUtc);
+        Assert.NotNull(mine.Changes[3].UndoneUtc);
+        Assert.Empty(theirs.Changes);
+        Assert.Contains(theirs.Notes, note => note.Contains("Nothing has been prepared"));
+    }
+
+    // ---- asking the user ---------------------------------------------------------------------------
+
+    [Fact]
+    public void TheUserIsAskedWhereTheClientCanAsk_AndOnlyAnExplicitYesCounts()
+    {
+        static IDictionary<string, InputResponse> Answer(string action) =>
+            new Dictionary<string, InputResponse> { [ChangeConfirmation.Key] = InputResponse.FromElicitResult(new ElicitResult { Action = action }) };
+
+        Assert.Equal(Confirmation.NotAsked, ChangeConfirmation.Decide(clientCanBeAsked: false, null));
+        Assert.Equal(Confirmation.Ask, ChangeConfirmation.Decide(clientCanBeAsked: true, null));
+        Assert.Equal(Confirmation.Ask, ChangeConfirmation.Decide(clientCanBeAsked: true, new Dictionary<string, InputResponse>()));
+        Assert.Equal(Confirmation.Confirmed, ChangeConfirmation.Decide(clientCanBeAsked: true, Answer("accept")));
+        Assert.Equal(Confirmation.Declined, ChangeConfirmation.Decide(clientCanBeAsked: true, Answer("decline")));
+        Assert.Equal(Confirmation.Declined, ChangeConfirmation.Decide(clientCanBeAsked: true, Answer("cancel")));
+    }
+
+    [Fact]
+    public void TheQuestionCarriesTheSummaryTheDetailsAndEveryWarning()
+    {
+        var question = ChangeConfirmation.Question(new ChangePreview
+        {
+            Summary = "Add a trip on Arnhem – Oberhausen on 2026-01-10.",
+            Diff = new Dictionary<string, string> { ["date"] = "2026-01-10" },
+            Warnings = ["This route already has a trip on 2026-01-10 (trip 6)."]
+        }, stationsToMark: 2);
+
+        Assert.StartsWith("Add a trip on Arnhem – Oberhausen on 2026-01-10.", question.Message);
+        Assert.Contains("date: 2026-01-10", question.Message);
+        Assert.Contains("Also marks 2 stations as visited", question.Message);
+        Assert.Contains("Warning: This route already has a trip", question.Message);
+        Assert.EndsWith("Save this to OVDB?", question.Message);
+    }
+}
+
+/// <summary>What step 4 changed in the app itself, outside the MCP server.</summary>
+public class RouteLastMapTests
+{
+    private static RoutesController Controller(OVDBDatabaseContext context, int user) =>
+        new(context, Mock.Of<IRouteRegionsService>(), Mock.Of<ITimezoneService>())
+        {
+            ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext { User = As(user) } }
+        };
+
+    private static UpdateRoute Update(params int[] maps) => new() { RouteId = UtrechtTram, Name = "Utrecht tram 22", RouteTypeId = Tram, Maps = maps.ToList() };
+
+    [Fact]
+    public async Task ARouteCannotBeTakenOffItsLastMap()
+    {
+        var context = await SeedAsync();
+        var controller = Controller(context, Me);
+
+        // The tram is on two of the user's maps: one may go, the last may not.
+        var one = await controller.PutRoute(UtrechtTram, Update(MainMap));
+        var none = await controller.PutRoute(UtrechtTram, Update());
+        // Someone else's map in the list does not count as one of theirs.
+        var onlyTheirs = await controller.PutRoute(UtrechtTram, Update(TheirMap));
+
+        Assert.IsType<NoContentResult>(one);
+        Assert.Contains("at least one of your maps", Assert.IsType<BadRequestObjectResult>(none).Value.ToString());
+        Assert.IsType<BadRequestObjectResult>(onlyTheirs);
+        Assert.Equal([MainMap], await context.RoutesMaps.AsNoTracking().Where(rm => rm.RouteId == UtrechtTram).Select(rm => rm.MapId).ToListAsync());
+    }
+
+    [Fact]
+    public async Task DeletingATripIsStillOnlyForItsOwner()
+    {
+        var context = await SeedAsync();
+        var service = new RouteInstanceService(context, Mock.Of<ITimezoneService>());
+
+        Assert.IsType<NotFoundResult>(await Controller(context, Someone).DeleteInstance(1, service));
+        Assert.IsType<OkResult>(await Controller(context, Me).DeleteInstance(1, service));
+        Assert.False(await context.RouteInstances.AnyAsync(ri => ri.RouteInstanceId == 1));
+    }
+}

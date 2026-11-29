@@ -28,7 +28,10 @@ public class McpEndToEndTests
     /// <summary>Every tool the server offers. A new one is added here on purpose, not by accident.</summary>
     private static readonly string[] ExpectedTools =
         ["get_profile", "resolve", "query_trips", "get_journey", "station_history", "get_achievements", "traewelling_inbox", "render_map",
-         "osm_find_lines", "osm_line_stops", "line_history"];
+         "osm_find_lines", "osm_line_stops", "line_history", "list_changes"];
+
+    /// <summary>What a token with write access sees on top of that.</summary>
+    private static readonly string[] WriteTools = ["prepare_add_trip", "apply_change", "undo_change"];
 
     private static async Task<IHost> StartAsync(bool enabled = true)
     {
@@ -52,6 +55,9 @@ public class McpEndToEndTests
                     services.AddKeyedSingleton<Microsoft.Extensions.Caching.Memory.IMemoryCache>("OsmCache",
                         (_, _) => new Microsoft.Extensions.Caching.Memory.MemoryCache(new Microsoft.Extensions.Caching.Memory.MemoryCacheOptions { SizeLimit = 100_000 }));
                     services.AddSingleton<IOsmLineService, OsmLineService>();
+                    services.AddScoped<IRouteInstanceService, RouteInstanceService>();
+                    services.AddScoped<IStationVisitService, StationVisitService>();
+                    services.AddSingleton(Moq.Mock.Of<ITimezoneService>());
                     // As in Startup: the app's JWT scheme is the default, the MCP scheme sits beside it.
                     services.AddAuthentication(options =>
                     {
@@ -86,10 +92,10 @@ public class McpEndToEndTests
         return host;
     }
 
-    private static async Task<string> TokenAsync(IHost host, int userId = McpTestData.Me)
+    private static async Task<string> TokenAsync(IHost host, int userId = McpTestData.Me, bool canWrite = false)
     {
         using var scope = host.Services.CreateScope();
-        var (_, token) = await scope.ServiceProvider.GetRequiredService<IMcpTokenService>().CreateAsync(userId, "test", false);
+        var (_, token) = await scope.ServiceProvider.GetRequiredService<IMcpTokenService>().CreateAsync(userId, "test", canWrite);
         return token;
     }
 
@@ -108,12 +114,12 @@ public class McpEndToEndTests
         return request;
     }
 
-    private static async Task<McpClient> ConnectAsync(IHost host, string token) =>
+    private static async Task<McpClient> ConnectAsync(IHost host, string token, McpClientOptions options = null) =>
         await McpClient.CreateAsync(new HttpClientTransport(new HttpClientTransportOptions
         {
             Endpoint = new Uri(host.GetTestServer().BaseAddress, McpSetup.Path),
             AdditionalHeaders = new Dictionary<string, string> { ["Authorization"] = "Bearer " + token }
-        }, host.GetTestClient(), loggerFactory: null, ownsHttpClient: true));
+        }, host.GetTestClient(), loggerFactory: null, ownsHttpClient: true), options);
 
     private static string Text(CallToolResult result) => string.Concat(result.Content.OfType<TextContentBlock>().Select(c => c.Text));
 
@@ -179,6 +185,116 @@ public class McpEndToEndTests
         Assert.Contains("\"visited\":\"got_on_off\"", Text(stops));
         Assert.NotEqual(true, found.IsError);
         Assert.Contains("\"searched\":{\"ref\":\"RE 99\",\"operator\":\"Arriva\"}", Text(found));
+    }
+
+    [Fact]
+    public async Task OnlyAWriteTokenSeesAndCallsTheToolsThatChangeData()
+    {
+        using var host = await StartAsync();
+        await using var reader = await ConnectAsync(host, await TokenAsync(host));
+        await using var writer = await ConnectAsync(host, await TokenAsync(host, canWrite: true));
+        var trip = new Dictionary<string, object> { ["route_id"] = McpTestData.ArnhemOberhausen, ["date"] = "2026-01-10", ["start_time"] = "10:31", ["end_time"] = "11:15" };
+
+        var readerTools = (await reader.ListToolsAsync()).Select(t => t.Name).ToList();
+        var writerTools = await writer.ListToolsAsync();
+        var refused = await Record.ExceptionAsync(async () =>
+        {
+            var result = await reader.CallToolAsync("prepare_add_trip", trip);
+            Assert.True(result.IsError);
+        });
+
+        Assert.Empty(readerTools.Intersect(WriteTools));
+        Assert.Equal(ExpectedTools.Concat(WriteTools).Order(), writerTools.Select(t => t.Name).Order());
+        // Refused either as an error result or as a protocol error: never carried out.
+        Assert.True(refused == null || refused is ModelContextProtocol.McpException);
+        using (var scope = host.Services.CreateScope())
+        {
+            Assert.Empty(scope.ServiceProvider.GetRequiredService<OVDBDatabaseContext>().McpChanges);
+        }
+        // Applying and undoing say they are not read-only, so a client asks before running them.
+        Assert.All(writerTools.Where(t => t.Name is "apply_change" or "undo_change"), tool =>
+        {
+            Assert.NotEqual(true, tool.ProtocolTool.Annotations?.ReadOnlyHint);
+            Assert.True(tool.ProtocolTool.Annotations?.DestructiveHint);
+        });
+    }
+
+    [Fact]
+    public async Task ATripIsPreparedAppliedAndUndoneOverTheWire()
+    {
+        using var host = await StartAsync();
+        await using var client = await ConnectAsync(host, await TokenAsync(host, canWrite: true));
+
+        var prepared = await client.CallToolAsync("prepare_add_trip", new Dictionary<string, object>
+        {
+            ["route_id"] = McpTestData.ArnhemOberhausen, ["date"] = "2020-01-10", ["start_time"] = "10:31", ["end_time"] = "11:15",
+            ["properties"] = new[] { new Dictionary<string, object> { ["key"] = "Materieel", ["value"] = "ICE 3" } }
+        });
+        var changeId = System.Text.Json.JsonDocument.Parse(Text(prepared)).RootElement.GetProperty("change_id").GetString();
+        var applied = await client.CallToolAsync("apply_change", new Dictionary<string, object> { ["change_id"] = changeId, ["station_ids"] = new[] { 7 } });
+        var log = await client.CallToolAsync("list_changes", new Dictionary<string, object>());
+        var undone = await client.CallToolAsync("undo_change", new Dictionary<string, object> { ["change_id"] = changeId });
+
+        Assert.NotEqual(true, prepared.IsError);
+        Assert.Contains("\"station_visits\":[", Text(prepared));
+        Assert.Contains("\"effect\":\"new\"", Text(prepared));
+        Assert.NotEqual(true, applied.IsError);
+        Assert.Contains("\"status\":\"applied\"", Text(applied));
+        Assert.Contains("\"stations_marked\":[\"Oberhausen Hbf\"]", Text(applied));
+        Assert.Contains("\"status\":\"applied\"", Text(log));
+        Assert.NotEqual(true, undone.IsError);
+        Assert.Contains("\"status\":\"undone\"", Text(undone));
+        using var scope = host.Services.CreateScope();
+        var context = scope.ServiceProvider.GetRequiredService<OVDBDatabaseContext>();
+        Assert.Equal(9, context.RouteInstances.Count());
+        // The token that made the change is on the record.
+        Assert.NotNull(context.McpChanges.Single().TokenId);
+    }
+
+    [Theory]
+    [InlineData("accept")]
+    [InlineData("decline")]
+    public async Task AClientThatCanAskTheUserIsAsked(string answer)
+    {
+        using var host = await StartAsync();
+        var asked = new List<string>();
+        await using var client = await ConnectAsync(host, await TokenAsync(host, canWrite: true), new McpClientOptions
+        {
+            Handlers = new McpClientHandlers
+            {
+                ElicitationHandler = (request, _) =>
+                {
+                    asked.Add(request?.Message);
+                    return ValueTask.FromResult(new ElicitResult { Action = answer });
+                }
+            }
+        });
+
+        var prepared = await client.CallToolAsync("prepare_add_trip", new Dictionary<string, object>
+        {
+            ["route_id"] = McpTestData.ArnhemOberhausen, ["date"] = "2025-06-14", ["start_time"] = "10:31", ["end_time"] = "11:15"
+        });
+        var changeId = System.Text.Json.JsonDocument.Parse(Text(prepared)).RootElement.GetProperty("change_id").GetString();
+        var applied = await client.CallToolAsync("apply_change", new Dictionary<string, object> { ["change_id"] = changeId });
+
+        // Asked once, by the server through the client, with what the user needs to decide.
+        var question = Assert.Single(asked);
+        Assert.StartsWith("Add a trip on Arnhem – Oberhausen on 2025-06-14", question);
+        Assert.Contains("Warning: This route already has a trip on 2025-06-14", question);
+        using var scope = host.Services.CreateScope();
+        var trips = scope.ServiceProvider.GetRequiredService<OVDBDatabaseContext>().RouteInstances.Count();
+        if (answer == "accept")
+        {
+            Assert.Contains("\"status\":\"applied\"", Text(applied));
+            Assert.Contains("confirmed by the user in the client", Text(applied));
+            Assert.Equal(10, trips);
+        }
+        else
+        {
+            // Anything but yes: nothing is saved, whatever the model wanted.
+            Assert.Contains("\"status\":\"not_applied\"", Text(applied));
+            Assert.Equal(9, trips);
+        }
     }
 
     [Fact]

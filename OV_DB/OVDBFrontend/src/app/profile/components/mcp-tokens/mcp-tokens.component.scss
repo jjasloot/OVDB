@@ -208,6 +208,50 @@
   }
 }
 
+.write-checkbox {
+  display: block;
+  margin-top: 4px;
+}
+
+.write-hint {
+  margin: 0 0 8px;
+  font-size: 13px;
+  opacity: 0.75;
+}
+
+.change-log {
+  margin-top: 24px;
+}
+
+.change-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 8px 0;
+}
+
+.change-details {
+  min-width: 0;
+}
+
+.change-summary {
+  display: block;
+  overflow-wrap: anywhere;
+}
+
+// A saved change stands out; one that came to nothing recedes.
+.scope-badge.change-applied {
+  background-color: #2e7d32;
+}
+
+.scope-badge.change-prepared {
+  background-color: #1565c0;
+}
+
+.scope-badge.change-failed {
+  background-color: #c62828;
+}
+
 .limit-reached {
   margin: 0;
   color: #666;

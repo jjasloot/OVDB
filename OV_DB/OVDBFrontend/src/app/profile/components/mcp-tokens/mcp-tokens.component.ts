@@ -4,6 +4,7 @@ import { AbstractControl, FormControl, ReactiveFormsModule, ValidationErrors, Va
 import { MatCardModule } from '@angular/material/card';
 import { MatFormFieldModule } from '@angular/material/form-field';
 import { MatInputModule } from '@angular/material/input';
+import { MatCheckboxModule } from '@angular/material/checkbox';
 import { MatButtonModule } from '@angular/material/button';
 import { MatIconModule } from '@angular/material/icon';
 import { MatDividerModule } from '@angular/material/divider';
@@ -16,7 +17,7 @@ import { environment } from 'src/environments/environment';
 import { ApiService } from '../../../services/api.service';
 import { TranslationService } from '../../../services/translation.service';
 import { AreYouSureDialogComponent } from '../../../are-you-sure-dialog/are-you-sure-dialog.component';
-import { CreatedMcpToken, McpToken } from '../../../models/mcp-token.model';
+import { CreatedMcpToken, McpChange, McpToken } from '../../../models/mcp-token.model';
 
 /** Both limits are enforced by the server; they are repeated here to say so before the request. */
 const MAX_NAME_LENGTH = 100;
@@ -46,6 +47,7 @@ function mcpEndpointUrl(): string {
     MatCardModule,
     MatFormFieldModule,
     MatInputModule,
+    MatCheckboxModule,
     MatButtonModule,
     MatIconModule,
     MatDividerModule,
@@ -77,6 +79,9 @@ export class McpTokensComponent implements OnInit, OnDestroy {
 
   private tokens = signal<McpToken[]>([]);
 
+  /** What assistants did with a write token, newest first. Empty for anyone who never made one. */
+  changes = signal<McpChange[]>([]);
+
   /** Newest first, whatever order the server lists them in, so a new token lands on top. */
   sortedTokens = computed(() =>
     [...this.tokens()].sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
@@ -100,6 +105,9 @@ export class McpTokensComponent implements OnInit, OnDestroy {
     nonNullable: true,
     validators: [nameRequired, Validators.maxLength(MAX_NAME_LENGTH)]
   });
+  /** Off unless ticked: only a token made with it can change anything. */
+  canWriteControl = new FormControl(false, { nonNullable: true });
+
   /** The name as a signal, so the counter and the create button follow it under OnPush. */
   nameValue = toSignal(this.nameControl.valueChanges, { initialValue: this.nameControl.value });
 
@@ -117,6 +125,7 @@ export class McpTokensComponent implements OnInit, OnDestroy {
           if (features.mcp === true) {
             this.enabled.set(true);
             this.loadTokens();
+            this.loadChanges();
           }
         },
         error: () => this.enabled.set(false)
@@ -143,6 +152,16 @@ export class McpTokensComponent implements OnInit, OnDestroy {
       });
   }
 
+  private loadChanges(): void {
+    this.apiService.getMcpChanges()
+      .pipe(takeUntilDestroyed(this.destroyRef))
+      .subscribe({
+        next: (changes) => this.changes.set(changes),
+        // The log is an extra: without it the card still does its job, so no message.
+        error: () => this.changes.set([])
+      });
+  }
+
   createToken(): void {
     if (!this.canCreate()) {
       this.nameControl.markAsTouched();
@@ -150,8 +169,7 @@ export class McpTokensComponent implements OnInit, OnDestroy {
     }
 
     this.creating.set(true);
-    // Read-only for now: write access comes with the write tools, in a later step.
-    this.apiService.createMcpToken({ name: this.nameControl.value.trim(), canWrite: false })
+    this.apiService.createMcpToken({ name: this.nameControl.value.trim(), canWrite: this.canWriteControl.value })
       .pipe(takeUntilDestroyed(this.destroyRef))
       .subscribe({
         next: (created) => {
@@ -166,6 +184,8 @@ export class McpTokensComponent implements OnInit, OnDestroy {
           }]);
           this.createdToken.set(created);
           this.nameControl.reset();
+          // Back to read-only, so the next token does not inherit write access by accident.
+          this.canWriteControl.reset();
           this.creating.set(false);
         },
         error: () => {

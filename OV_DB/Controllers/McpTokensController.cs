@@ -1,6 +1,7 @@
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using OV_DB.Mcp;
+using OV_DB.Mcp.Changes;
 using OV_DB.Services;
 using System;
 using System.Collections.Generic;
@@ -37,15 +38,10 @@ public class McpTokensController(IMcpTokenService tokenService, IFeatureService 
         {
             return NotFound();
         }
-        if (request?.CanWrite == true)
-        {
-            // The server has no tools that change data yet. Refused rather than stored, so a token
-            // made today cannot quietly gain write access the day those tools arrive.
-            return BadRequest("Write access is not available yet: the MCP server is read-only.");
-        }
         try
         {
-            var (info, token) = await tokenService.CreateAsync(User.GetUserId(), request?.Name, canWrite: false, cancellationToken);
+            // Read-only unless asked for: only a token made with write access sees the tools that change data.
+            var (info, token) = await tokenService.CreateAsync(User.GetUserId(), request?.Name, canWrite: request?.CanWrite == true, cancellationToken);
             var created = new CreatedMcpTokenDTO { Token = token };
             McpTokenDTO.Fill(created, info);
             return Ok(created);
@@ -54,6 +50,30 @@ public class McpTokensController(IMcpTokenService tokenService, IFeatureService 
         {
             return BadRequest(exception.Message);
         }
+    }
+
+    /// <summary>What assistants prepared, saved and undid for this user through the MCP server, newest first.</summary>
+    [HttpGet("changes")]
+    public async Task<ActionResult<List<McpChangeDTO>>> Changes([FromServices] McpChangeService changes, CancellationToken cancellationToken)
+    {
+        if (!featureService.Mcp)
+        {
+            return NotFound();
+        }
+        var userId = User.GetUserId();
+        var rows = await changes.ListAsync(userId, 50, cancellationToken);
+        return Ok(rows.Select(change => new McpChangeDTO
+        {
+            Id = change.Id,
+            Kind = change.Kind,
+            Status = changes.StatusOf(change),
+            Summary = McpChangeService.PreviewOf(change).Summary,
+            // Also for a token revoked since: the log says who made a change, not who still can.
+            TokenName = change.Token?.Name,
+            CreatedAt = DateTime.SpecifyKind(change.CreatedAt, DateTimeKind.Utc),
+            AppliedAt = change.AppliedAt is { } applied ? DateTime.SpecifyKind(applied, DateTimeKind.Utc) : null,
+            UndoneAt = change.UndoneAt is { } undone ? DateTime.SpecifyKind(undone, DateTimeKind.Utc) : null
+        }).ToList());
     }
 
     [HttpDelete("{id:int}")]
@@ -94,6 +114,19 @@ public class McpTokensController(IMcpTokenService tokenService, IFeatureService 
             dto.LastUsedAt = info.LastUsedAt is { } used ? DateTime.SpecifyKind(used, DateTimeKind.Utc) : null;
             return dto;
         }
+    }
+
+    public class McpChangeDTO
+    {
+        public Guid Id { get; set; }
+        public string Kind { get; set; }
+        /// <summary>prepared, expired, applied, undone or failed.</summary>
+        public string Status { get; set; }
+        public string Summary { get; set; }
+        public string TokenName { get; set; }
+        public DateTime CreatedAt { get; set; }
+        public DateTime? AppliedAt { get; set; }
+        public DateTime? UndoneAt { get; set; }
     }
 
     public class CreatedMcpTokenDTO : McpTokenDTO
