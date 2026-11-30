@@ -453,7 +453,9 @@ type and the maps are set in the same change, so the route never sits half-confi
   judged by its name — only one of the same operator (or, when OpenStreetMap names none, the same
   type), as line numbers recur in every town.
 - The section is dashed in the line's own OpenStreetMap colour, unless that is too pale to see
-  on the canvas (under 2:1 against white, like Amsterdam's yellow metro 54).
+  on the canvas (under 2:1 against white, like Amsterdam's yellow metro 54). Dashed lines are
+  drawn last, each dash with a thin outline and the gaps left open, so on track the user already
+  has the section stays on top and their route shows between the dashes.
 - A check-in's note is shown in the preview, with the fact that it is not saved (neither does
   the app's own import keep it).
 - The picture draws the user's routes that reach the section's stations, and for stops that are
@@ -654,6 +656,18 @@ to opposite-direction routes as "add the trip there"; the import picture drew no
 city line; a route with no ends gave "the route's ends are  – ."; and the gaps prompt now counts
 a missing property by year (bus vehicle types were simply not recorded before 2020) and says
 which types "buses" covered.
+
+**Tested a fifth time 2026-11-30** (2023 by train, Düsseldorf Hbf by tram, Utrecht CS by train,
+the whole inbox, "since last summer, buses and trams"). The year review, the tram run and the
+period rule went well. Found and fixed since: the section to import vanished under the user's
+own route on shared track; `osm_find_lines` with operator "NS" missed OpenStreetMap's
+"Nederlandse Spoorwegen" (it now searches every name OVDB has for the operator, and passes the
+`service` tag); `osm_line_stops` took the tram stop next to a station, and both platforms of a
+stop, for the station (consecutive stops at one station are now one call, and a tram, bus or
+ferry stop needs to be within 120 m of a station whose name it does not share); five lookups
+were spent around Utrecht where a free `resolve` near the station already showed every station
+visited; a "Sprinter" check-in had no way to find its line; an "Intercity" check-in landed on a
+Sprinter route; and km per country invited "4,075 km in France" for trips that only ended there.
 
 **Tested a fourth time 2026-11-30** (this year so far, Enschede by bus, Köln Hbf by train, one
 inbox day, "just the last two years"). The Köln run, the triage and the gaps report went well.

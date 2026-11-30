@@ -69,9 +69,20 @@ public class OsmLineReader(IOsmLineService osm, IStationTripMatcher matcher)
         // An id no stop has means "the whole line" to the importer's own section reader.
         osm.ReadSection(relation, fromStop ?? -1, toStop ?? -1);
 
-    /// <summary>The OVDB station each stop is, or null: same length and order as the stops.</summary>
-    public async Task<IReadOnlyList<StationCandidate?>> MatchAsync(IReadOnlyList<OsmStop> stops, CancellationToken cancellationToken) =>
-        await matcher.MatchEachStopAsync(stops.Select(s => new StopPoint(s.Name ?? "", s.Lat, s.Lon)).ToList(), cancellationToken);
+    /// <summary>
+    /// The OVDB station each stop is, or null: same length and order as the stops. OVDB has railway
+    /// stations only, so on a tram, bus or ferry line a stop is a station only right next to it
+    /// (120 m) or by the same name: "Hammer Dorfstraße" is not Düsseldorf-Hamm.
+    /// </summary>
+    public async Task<IReadOnlyList<StationCandidate?>> MatchAsync(IReadOnlyList<OsmStop> stops, CancellationToken cancellationToken, OsmRelationData? relation = null) =>
+        await matcher.MatchEachStopAsync(stops.Select(s => new StopPoint(s.Name ?? "", s.Lat, s.Lon)).ToList(), cancellationToken,
+            IsStreetMode(relation?.Tags.GetValueOrDefault("route")) ? StreetStopMetres : null);
+
+    /// <summary>How close a tram, bus or ferry stop must be to a railway station whose name it does not share.</summary>
+    public const double StreetStopMetres = 120.0;
+
+    private static bool IsStreetMode(string? route) =>
+        route is "tram" or "bus" or "trolleybus" or "minibus" or "share_taxi" or "ferry" or "coach";
 
     /// <summary>Runs an OpenStreetMap lookup; its two expected failures become messages the model can act on.</summary>
     public static async Task<T> Guarded<T>(Func<Task<T>> lookup)

@@ -72,11 +72,15 @@ public class OsmTools(OVDBDatabaseContext dbContext, IOsmLineService osm, OsmLin
             stationName = station.Name;
         }
 
+        // The operator as OVDB knows it goes by all its names: OpenStreetMap may spell out what the
+        // user calls "NS" ("Nederlandse Spoorwegen").
+        var operatorNames = await OperatorNamesAsync(@operator, cancellationToken);
         var found = await OsmLineReader.Guarded(() => osm.SearchLinesAsync(new OsmLineSearch
         {
             Reference = @ref,
             Network = network,
             Operator = @operator,
+            OperatorNames = operatorNames,
             RouteType = type,
             Near = near,
             Date = day
@@ -101,6 +105,7 @@ public class OsmTools(OVDBDatabaseContext dbContext, IOsmLineService osm, OsmLin
             Network = l.Network,
             RouteType = l.Route,
             Colour = l.Colour,
+            Service = string.IsNullOrWhiteSpace(l.Service) ? null : l.Service,
             MapperNote = l.Fixme
         }).ToList();
 
@@ -114,7 +119,7 @@ public class OsmTools(OVDBDatabaseContext dbContext, IOsmLineService osm, OsmLin
         }
         Echo("ref", @ref);
         Echo("network", network);
-        Echo("operator", @operator);
+        Echo("operator", operatorNames.Count > 1 ? string.Join(" or ", operatorNames) : @operator);
         Echo("station", stationName == null ? null : $"{stationName} (within {OsmLineService.NearStopMetres} m)");
         Echo("route_type", type?.ToString());
         Echo("date", date);
@@ -152,7 +157,7 @@ public class OsmTools(OVDBDatabaseContext dbContext, IOsmLineService osm, OsmLin
     {
         var userId = lookups.Begin(user);
         var relation = await reader.RelationAsync(osm_relation_id, date, userId, cancellationToken);
-        var stations = await reader.MatchAsync(relation.Stops, cancellationToken);
+        var stations = await reader.MatchAsync(relation.Stops, cancellationToken, relation);
 
         var stationIds = stations.Where(s => s != null).Select(s => s!.StationId).Distinct().ToList();
         var visits = await dbContext.StationVisits.AsNoTracking()
@@ -207,7 +212,7 @@ public class OsmTools(OVDBDatabaseContext dbContext, IOsmLineService osm, OsmLin
                 $"This line has {section.Count} stops; at most {MaxHistoryStops} at a time. Give from_stop and to_stop (osm_stop_id from osm_line_stops) for a section.");
         }
 
-        var stations = await reader.MatchAsync(section, cancellationToken);
+        var stations = await reader.MatchAsync(section, cancellationToken, relation);
         var stationIds = stations.Where(s => s != null).Select(s => s!.StationId).Distinct().ToList();
         var dutch = await lookups.PrefersDutchAsync(userId, cancellationToken);
         var known = (await facts.ForStationsAsync(userId, stationIds, dutch, null, cancellationToken)).ToDictionary(i => i.Id);
@@ -317,6 +322,27 @@ public class OsmTools(OVDBDatabaseContext dbContext, IOsmLineService osm, OsmLin
             : throw new McpException($"route_type must be one of: {string.Join(", ", RouteTypes)}.");
     }
 
+    /// <summary>
+    /// The operator asked for, and the other names OVDB has for it when it is one of OVDB's
+    /// operators by one of its names: "NS" gives NS and Nederlandse Spoorwegen. Just the name
+    /// asked for otherwise; empty without one.
+    /// </summary>
+    private async Task<List<string>> OperatorNamesAsync(string? name, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return [];
+        }
+        var asked = name.Trim();
+        var all = await dbContext.Operators.AsNoTracking().Select(o => o.Names).ToListAsync(cancellationToken);
+        var names = new List<string> { asked };
+        foreach (var operatorNames in all.Where(n => n != null && n.Any(x => string.Equals(x?.Trim(), asked, StringComparison.OrdinalIgnoreCase))))
+        {
+            names.AddRange(operatorNames.Where(x => !string.IsNullOrWhiteSpace(x)).Select(x => x.Trim()));
+        }
+        return names.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
     private static int RailRank(string? route)
     {
         var rank = Array.IndexOf(RailFirst, route ?? "");
@@ -348,6 +374,8 @@ public sealed class OsmLineItem
     public string? Network { get; set; }
     public string? RouteType { get; set; }
     public string? Colour { get; set; }
+    /// <summary>OpenStreetMap's <c>service</c> tag: commuter, regional, long_distance, high_speed, night… — which trains stop most.</summary>
+    public string? Service { get; set; }
     /// <summary>The relation's <c>fixme</c> tag: what its mappers say is wrong or missing.</summary>
     public string? MapperNote { get; set; }
 }

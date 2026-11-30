@@ -108,7 +108,8 @@ public interface IStationTripMatcher
     /// where it is none. For a caller that shows the calling pattern itself rather than the
     /// stations it adds up to.
     /// </summary>
-    Task<IReadOnlyList<StationCandidate>> MatchEachStopAsync(IReadOnlyList<StopPoint> stops, CancellationToken cancellationToken = default);
+    /// <param name="withoutNameMetres">How close a stop must be to count as a station whose name it does not share; default 250 m.</param>
+    Task<IReadOnlyList<StationCandidate>> MatchEachStopAsync(IReadOnlyList<StopPoint> stops, CancellationToken cancellationToken = default, double? withoutNameMetres = null);
 
     /// <summary>
     /// Whether the route index is already built for the data as it stands, answered without
@@ -425,8 +426,9 @@ public class StationTripMatcher(OVDBDatabaseContext dbContext, IMatcherIndexCach
         return order.Select(id => matched[id]).ToList();
     }
 
-    public async Task<IReadOnlyList<StationCandidate>> MatchEachStopAsync(IReadOnlyList<StopPoint> stops, CancellationToken cancellationToken = default)
+    public async Task<IReadOnlyList<StationCandidate>> MatchEachStopAsync(IReadOnlyList<StopPoint> stops, CancellationToken cancellationToken = default, double? withoutNameMetres = null)
     {
+        var tight = withoutNameMetres ?? StopMatchMetres;
         // Only the station index: a calling pattern says nothing about route geometry, so building
         // it here would be hundreds of megabytes read to answer a question about points.
         var index = await GetStationIndexAsync(cancellationToken);
@@ -477,11 +479,38 @@ public class StationTripMatcher(OVDBDatabaseContext dbContext, IMatcherIndexCach
             }
 
             // Beyond the tight radius, only take it if the names agree.
-            if (pick.Distance > StopMatchMetres && !NameMatches(name, stops[i].Name))
+            if (pick.Distance > tight && !NameMatches(name, stops[i].Name))
             {
                 continue;
             }
             results[i] = new StationCandidate(pick.StationId, name, VisitEvidence.Stopover, pick.Distance);
+        }
+
+        // Stops one after another that come out as the same station are one call there: the stop
+        // next door (a tram stop by the station, a platform listed twice) is not that station too.
+        // The one with its name, else the nearest, keeps it. A loop that comes back later keeps both.
+        for (var start = 0; start < results.Length;)
+        {
+            var end = start;
+            while (results[start] != null && end + 1 < results.Length && results[end + 1]?.StationId == results[start].StationId)
+            {
+                end++;
+            }
+            if (end > start)
+            {
+                var keep = Enumerable.Range(start, end - start + 1)
+                    .OrderBy(i => NameMatches(results[i].StationName, stops[i].Name) ? 0 : 1)
+                    .ThenBy(i => results[i].DistanceMetres)
+                    .First();
+                for (var i = start; i <= end; i++)
+                {
+                    if (i != keep)
+                    {
+                        results[i] = null!;
+                    }
+                }
+            }
+            start = end + 1;
         }
         return results;
     }

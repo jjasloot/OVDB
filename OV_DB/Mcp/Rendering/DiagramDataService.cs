@@ -454,7 +454,7 @@ public class DiagramDataService(OVDBDatabaseContext dbContext, TripQueryService 
         }
         var relation = await osmLines.RelationAsync(relationId.Value, date, userId, cancellationToken);
         var section = OsmLineReader.Section(relation, fromStop, toStop);
-        var matched = await osmLines.MatchAsync(section, cancellationToken);
+        var matched = await osmLines.MatchAsync(section, cancellationToken, relation);
 
         var stationIds = matched.Where(m => m != null).Select(m => m!.StationId).Distinct().ToList();
         var visits = await dbContext.StationVisits.AsNoTracking()
@@ -548,8 +548,8 @@ public class DiagramDataService(OVDBDatabaseContext dbContext, TripQueryService 
         }
 
         var view = ViewAround(track.Select(p => new Coordinate(p.Lon, p.Lat)));
-        // The planned line first, the user's own routes over it: where they already rode it shows
-        // solid, what would be new stays dashed.
+        // The planned line is drawn over the user's own routes (the renderer puts dashed lines last):
+        // where they have a route along it, grey shows between the dashes.
         var colour = Colour(relation.Tags.GetValueOrDefault("colour")) is { } own && Visible(own) ? own : PlannedColour;
         var lines = new List<DiagramLine> { new(track, colour, Dashed: true) };
         var drawnRoutes = 0;
@@ -575,7 +575,7 @@ public class DiagramDataService(OVDBDatabaseContext dbContext, TripQueryService 
         {
             notes.Add("The user's own routes are missing from this picture: OVDB is rebuilding its station index (it does after a restart or a new route). render_map with subject 'line' draws them in a minute.");
         }
-        notes.Add("Where a grey route of the user's covers the dashed line, they have a route along it; what stays dashed would be new track for them.");
+        notes.Add("Where grey shows between the dashes, the user has a route along the line; dashes on bare canvas would be new track for them.");
         notes.Add("Dashed is the line as mapped in OpenStreetMap, not a ride. A station drawn as 'a route of theirs reaches it' has no visit record: whether a train stopped there is not known.");
         notes.Add("Line and stops: OpenStreetMap (© OpenStreetMap contributors, ODbL).");
         return new DiagramSubject(new DiagramRequest(lines, stations, legend), drawnRoutes, 0, notes);

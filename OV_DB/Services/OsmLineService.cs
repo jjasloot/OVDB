@@ -77,6 +77,8 @@ namespace OV_DB.Services
         public string Network { get; init; }
         /// <summary>Part of the <c>operator</c> tag, any case.</summary>
         public string Operator { get; init; }
+        /// <summary>Instead of <see cref="Operator"/>: any of these names, each a part of the tag ("NS" or "Nederlandse Spoorwegen").</summary>
+        public IReadOnlyList<string> OperatorNames { get; init; }
         public OSMRouteType? RouteType { get; init; }
         /// <summary>Only lines with a stop or platform within <see cref="OsmLineService.NearStopMetres"/> of this point.</summary>
         public (double Lat, double Lon)? Near { get; init; }
@@ -87,7 +89,7 @@ namespace OV_DB.Services
     /// <summary>A route relation found by a search: tags only.</summary>
     public sealed record OsmLineSummary(
         long Id, string Name, string Ref, string From, string To, string Operator, string Network,
-        string Colour, string Route, string Fixme, double? Lat, double? Lon);
+        string Colour, string Route, string Fixme, double? Lat, double? Lon, string Service = null);
 
     public interface IOsmLineService
     {
@@ -191,7 +193,8 @@ namespace OV_DB.Services
                         l.Tags.GetValueOrDefault("route"),
                         l.Tags.GetValueOrDefault("fixme"),
                         l.Center?.Lat,
-                        l.Center?.Lon))
+                        l.Center?.Lon,
+                        l.Tags.GetValueOrDefault("service")))
                     .ToList();
                 entry.SetSize(Math.Max(1, lines.Count));
                 return lines;
@@ -430,7 +433,16 @@ namespace OV_DB.Services
             {
                 filters.Append($"[\"network\"~\"{QlString(RegexLiteral(search.Network.Trim()))}\",i]");
             }
-            if (!string.IsNullOrWhiteSpace(search.Operator))
+            var operatorNames = (search.OperatorNames ?? [])
+                .Where(n => !string.IsNullOrWhiteSpace(n))
+                .Select(n => n.Trim())
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            if (operatorNames.Count > 0)
+            {
+                filters.Append($"[\"operator\"~\"{QlString(string.Join("|", operatorNames.Select(RegexLiteral)))}\",i]");
+            }
+            else if (!string.IsNullOrWhiteSpace(search.Operator))
             {
                 filters.Append($"[\"operator\"~\"{QlString(RegexLiteral(search.Operator.Trim()))}\",i]");
             }

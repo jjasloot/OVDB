@@ -217,6 +217,31 @@ public class McpDiagramRendererTests
         Assert.All(stations.Where(s => s.MustLabel), s => Assert.Contains(s.Name, labelled));
     }
 
+    // A section to import on track the user already has must still show: dashed on top, with the
+    // user's route visible between the dashes.
+    [Fact]
+    public void ADashedLineIsDrawnOverTheUsersRoutes()
+    {
+        const string Orange = "#ff7f00", Grey = "#7a8a99";
+        var points = new[] { (5.0, 52.0), (6.0, 52.0) };
+        var result = Render([new DiagramLine([.. points.Select(p => new DiagramPoint(p.Item1, p.Item2))], Orange, Dashed: true), Line(Grey, points)],
+            [Station("A", 5.0, 52.0, must: true), Station("B", 6.0, 52.0, must: true)], preview: "dash-over-route");
+
+        using var image = Image.Load<Rgb24>(result.Png);
+        int orange = 0, grey = 0;
+        for (var y = 0; y < image.Height; y++)
+        {
+            for (var x = 0; x < image.Width; x++)
+            {
+                var p = image[x, y];
+                orange += p.R > 220 && p.G is > 100 and < 160 && p.B < 60 ? 1 : 0;
+                grey += Math.Abs(p.R - 0x7a) < 12 && Math.Abs(p.G - 0x8a) < 12 && Math.Abs(p.B - 0x99) < 12 ? 1 : 0;
+            }
+        }
+        Assert.True(orange > 100, $"{orange} orange pixels");
+        Assert.True(grey > 30, $"{grey} grey pixels");
+    }
+
     // A label's halo hides the lines under it. A long name in the middle of a dense mesh would wipe
     // out a whole stretch (it hid Prague, once): a station that may go unnamed then does.
     [Fact]

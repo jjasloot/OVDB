@@ -166,7 +166,7 @@ public class ImportRouteChange(
             Trip = tripRequest
         };
 
-        var proposals = tripRequest == null ? [] : await ProposeStationsAsync(userId, stops, tripRequest.Date, cancellationToken);
+        var proposals = tripRequest == null ? [] : await ProposeStationsAsync(userId, relation, stops, tripRequest.Date, cancellationToken);
         request.ProposedStations = proposals.Select(p => new ProposedVisit { StationId = p.StationId, Level = p.Level }).ToList();
         if (tripRequest != null)
         {
@@ -174,7 +174,7 @@ public class ImportRouteChange(
             warnings.AddRange(await addTrip.DuplicateWarningsAsync(userId, tripRequest, dutch, cancellationToken));
         }
         // OVDB's own station names where a stop is one: "Lichtenvoorde-Groenlo", not "Lievelde, Lichtenvoorde-Groenlo".
-        var stopStations = await osmLines.MatchAsync(stops, cancellationToken);
+        var stopStations = await osmLines.MatchAsync(stops, cancellationToken, relation);
         if (checkIn != null && stops.Count >= 2)
         {
             string StopName(int i) => stopStations[i]?.StationName ?? OsmLineReader.StopName(stops[i]);
@@ -306,9 +306,9 @@ public class ImportRouteChange(
     /// What OpenStreetMap's calling pattern suggests for a ride over the whole section: got on or off
     /// at its two ends, stopped at the stations between. Only where that adds to the user's record.
     /// </summary>
-    private async Task<List<StationProposal>> ProposeStationsAsync(int userId, IReadOnlyList<OsmStop> stops, DateTime date, CancellationToken cancellationToken)
+    private async Task<List<StationProposal>> ProposeStationsAsync(int userId, OsmRelationData relation, IReadOnlyList<OsmStop> stops, DateTime date, CancellationToken cancellationToken)
     {
-        var matched = await osmLines.MatchAsync(stops, cancellationToken);
+        var matched = await osmLines.MatchAsync(stops, cancellationToken, relation);
         var ids = matched.Where(m => m != null).Select(m => m!.StationId).Distinct().ToList();
         if (ids.Count == 0)
         {

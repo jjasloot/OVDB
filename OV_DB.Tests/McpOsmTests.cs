@@ -354,6 +354,44 @@ public class McpOsmToolsTests
     }
 
     [Fact]
+    public async Task AnOperatorIsSearchedByEveryNameOvdbHasForIt()
+    {
+        var (tools, overpass, _) = await SetUpAsync((2, "RS 31", "train", "Zutphen", "Winterswijk"));
+
+        var known = await tools.FindLines(As(Me), station_id: Zutphen, @operator: "ns");
+        var unknown = await tools.FindLines(As(Me), station_id: Zutphen, @operator: "Keolis");
+
+        // OVDB's NS is also "Nederlandse Spoorwegen", which is how OpenStreetMap writes it.
+        Assert.Contains("Nederlandse Spoorwegen", overpass.Queries[0]);
+        Assert.Equal("ns or Nederlandse Spoorwegen", known.Searched["operator"]);
+        Assert.Equal("Keolis", unknown.Searched["operator"]);
+    }
+
+    [Fact]
+    public async Task StopsInARowAtOneStationAreOneCall_AndAStreetStopNeedsToBeRightThere()
+    {
+        var context = await SeedAsync();
+        var matcher = await MatcherAsync(context);
+
+        // Two platforms of Zutphen in a row; later the line comes back (a loop): that call stays.
+        var stations = await matcher.MatchEachStopAsync(
+        [
+            new StopPoint("Zutphen, perron 1", 52.1452, 6.1941),
+            new StopPoint("Zutphen", 52.145, 6.194),
+            new StopPoint("Winterswijk", 51.968, 6.716),
+            new StopPoint("Zutphen, perron 3", 52.1452, 6.1939)
+        ]);
+        // A stop 200 m from Zutphen under another name: a station for a train, not for a tram.
+        StopPoint[] nearby = [new StopPoint("Zutphen, Stationsplein", 52.1468, 6.194)];
+        var asTrain = await matcher.MatchEachStopAsync(nearby);
+        var asTram = await matcher.MatchEachStopAsync(nearby, default, OsmLineReader.StreetStopMetres);
+
+        Assert.Equal([null, Zutphen, Winterswijk, Zutphen], stations.Select(s => s?.StationId));
+        Assert.Equal(Zutphen, asTrain[0]?.StationId);
+        Assert.Null(asTram[0]);
+    }
+
+    [Fact]
     public async Task LinesAtAStationAreSearchedAroundIt_TrainsFirst()
     {
         var (tools, overpass, _) = await SetUpAsync((3, "82", "bus", "Zutphen", "Vorden"), (2, "RS 31", "train", "Zutphen", "Winterswijk"), (1, "RE 99", "train", "Dieren", "Hengelo"));

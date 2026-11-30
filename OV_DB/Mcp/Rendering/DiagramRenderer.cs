@@ -63,6 +63,8 @@ public sealed class DiagramRenderer(IFontLoader fontLoader) : IDiagramRenderer
     private const float PadSide = 44, PadTop = 40, PadBottom = 46;
 
     private const float LineWidth = 3f, DashedLineWidth = 2.6f, CasingExtra = 3f;
+    // A dash and a gap, in line widths, and the outline around each dash in pixels.
+    private const float DashOn = 2.6f, DashOff = 1.7f, DashedOutline = 1.6f;
     private const float SimplifyTolerance = 0.7f;
 
     private const float NameSize = 11.5f, EmphasisSize = 13f, DetailSize = 10f;
@@ -649,7 +651,9 @@ public sealed class DiagramRenderer(IFontLoader fontLoader) : IDiagramRenderer
 
     private static void DrawLines(IImageProcessingContext ctx, Scene scene, Palette palette)
     {
-        foreach (var line in scene.Lines)
+        // Dashed lines last: a planned section on track the user already has must stay visible on
+        // top of their route, not vanish under it.
+        foreach (var line in scene.Lines.OrderBy(l => l.Source.Dashed))
         {
             if (line.Pixels.Length < 2)
             {
@@ -657,14 +661,23 @@ public sealed class DiagramRenderer(IFontLoader fontLoader) : IDiagramRenderer
             }
             var path = new SixLabors.ImageSharp.Drawing.Path(new LinearLineSegment(line.Pixels));
             var colour = palette.Visible(line.Source.Colour);
-            var width = line.Source.Dashed ? DashedLineWidth : LineWidth;
+            if (line.Source.Dashed)
+            {
+                // Each dash gets a thin outline of its own, and the gaps stay open: a route of the
+                // user's underneath shows between the dashes, which is how the overlap reads.
+                const float outline = DashedOutline;
+                var scale = DashedLineWidth / (DashedLineWidth + outline);
+                ctx.Draw(Strokes, new PatternPen(new PenOptions(palette.Canvas, DashedLineWidth + outline, [DashOn * scale, DashOff * scale])
+                    { JointStyle = JointStyle.Round, EndCapStyle = EndCapStyle.Butt }), path);
+                ctx.Draw(Strokes, new PatternPen(new PenOptions(colour, DashedLineWidth, [DashOn, DashOff])
+                    { JointStyle = JointStyle.Round, EndCapStyle = EndCapStyle.Butt }), path);
+                continue;
+            }
 
             // The casing is what makes a crossing read as one line passing over another. Its ends
             // are cut square so it does not bite into the line this one connects to.
-            ctx.Draw(Strokes, Stroke(palette.Canvas, width + CasingExtra, EndCapStyle.Butt), path);
-            ctx.Draw(Strokes, line.Source.Dashed
-                ? new PatternPen(new PenOptions(colour, width, [2.6f, 1.7f]) { JointStyle = JointStyle.Round, EndCapStyle = EndCapStyle.Butt })
-                : Stroke(colour, width, EndCapStyle.Round), path);
+            ctx.Draw(Strokes, Stroke(palette.Canvas, LineWidth + CasingExtra, EndCapStyle.Butt), path);
+            ctx.Draw(Strokes, Stroke(colour, LineWidth, EndCapStyle.Round), path);
         }
     }
 
