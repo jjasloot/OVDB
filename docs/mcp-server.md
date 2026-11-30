@@ -263,7 +263,10 @@ and trip count, a property's yes/no counts and ten
 most used values, and for a station the user's visit level plus `trips`: how many of their trips
 start, end or pass within 300 m — so "not visited" does not read as "never been near" (only
 when the matcher's index is already built; resolve does not wait for it). Without a query it
-lists what there is, most used first; a station search takes a query, a position, or both. A
+lists what there is, most used first; a station search takes a query, a position, or both. It
+also tries the other spelling of a station word ("Köln Hbf" finds "Köln Hauptbahnhof"; Hbf,
+Bf and CS against Hauptbahnhof, Bahnhof and Centraal), and puts a town's main station right
+after an exact match ("Freiburg" gives the Hauptbahnhof first, not the ninth). A
 route query of a line number and a colon (`52:`) asks for that line: its line number, or a name
 starting with it ("52 Amsterdam Centraal Station - Zuid", the older naming) — not every name
 with "52:" in it, which for `1:` was 534 routes.
@@ -447,7 +450,12 @@ type and the maps are set in the same change, so the route never sits half-confi
 - Warns when the user already has a route between the same two ends, saying which way it runs:
   the same way, add the trip there; the other way, that is right only if the user keeps one
   route for both directions. A route of the same line with no ends set is named too, to be
-  judged by its name.
+  judged by its name — only one of the same operator (or, when OpenStreetMap names none, the same
+  type), as line numbers recur in every town.
+- The section is dashed in the line's own OpenStreetMap colour, unless that is too pale to see
+  on the canvas (under 2:1 against white, like Amsterdam's yellow metro 54).
+- A check-in's note is shown in the preview, with the fact that it is not saved (neither does
+  the app's own import keep it).
 - The picture draws the user's routes that reach the section's stations, and for stops that are
   no OVDB station (tram, metro and bus stops) the ones passing within 100 m, or a city line would
   show nothing of the user's underneath.
@@ -582,8 +590,10 @@ short way. **Built** (`OV_DB/Mcp/Prompts/OvdbPrompts.cs`): only text, nothing re
 - `year_in_review(year?)` — totals against the year before (in one call; hours only when both
   years are about as complete), per month, type, country and operator, records, the most-ridden
   lines (by line number: per route splits each line into directions and old copies),
-  achievements (latest tier only, said so), and a picture. A question about one kind of
-  transport ("on the rails") narrows every call to it.
+  achievements (latest tier only, said so), and a picture. A year not yet over is compared with
+  the same part of the year before, never with a whole year. Lines are ranked by line number and
+  operator, since "2" is another line in every town. A question about one kind of transport ("on
+  the rails") narrows every call to it.
 - `new_stations_near(place, mode?)` — the lines around a station or town: *where*, not *when*.
   It was "plan a day out", reframed: OVDB has no timetables, so the prompt forbids times,
   frequencies and connections and points to the operator's planner. It takes a town's main
@@ -593,8 +603,10 @@ short way. **Built** (`OV_DB/Mcp/Prompts/OvdbPrompts.cs`): only text, nothing re
   once, and when nothing near is new, the stations where the user only stopped. For trams, buses
   and the like the text is another one: their stops have no visit record, so it asks which lines
   the user has not ridden and ranks those by stops. It searches the whole network, not only the
-  lines at the main station (Amsterdam Centraal has 6 of the 16 GVB tram lines), checks what was
-  ridden by the lines' operator, and when every line was ridden says which one longest ago.
+  lines at the main station (Amsterdam Centraal has 6 of the 16 GVB tram lines), keeping only
+  the network's lines that serve the town ('Twente' is a region), checks what was ridden by
+  place — not by operator: Arriva's 4, 6 and 7 in Maastricht and Heerlen are not Enschede's —
+  and when every line was ridden says which one longest ago.
 - `triage_traewelling_inbox(date?)` — one table of proposals first (import onto which route,
   import a new route, ignore; per conflict apply times, re-import or dismiss), then each change
   prepared, previewed and applied one at a time on the user's yes. The route is found with
@@ -643,10 +655,17 @@ city line; a route with no ends gave "the route's ends are  – ."; and the gaps
 a missing property by year (bus vehicle types were simply not recorded before 2020) and says
 which types "buses" covered.
 
+**Tested a fourth time 2026-11-30** (this year so far, Enschede by bus, Köln Hbf by train, one
+inbox day, "just the last two years"). The Köln run, the triage and the gaps report went well.
+Found and fixed since: the year so far was compared with a whole year; the bus check by
+operator took other towns' lines for ridden; a regional network search drowned the town's own
+lines; "Köln Hbf" found nothing; the same-line warning named other cities' bus 54; a yellow
+section vanished from its picture; and the gaps prompt had no rule for a period.
+
 Not built: an `offset` for `traewelling_inbox`; route ids on '+' groups; per-tier achievement
-dates; a compact `get_profile`; ranking a town's main station first in `resolve`, and keeping its
-"rebuilding the station index" hint when a page hint is also given; merging a line's
-per-platform duplicate stops in `osm_line_stops`.
+dates; a compact `get_profile`; keeping `resolve`'s "rebuilding the station index" hint when a
+page hint is also given; merging a line's per-platform duplicate stops in `osm_line_stops`; a
+faster station search in `osm_find_lines` (21–36 s at Köln and Enschede).
 
 ## 9. Groundwork in the existing code
 

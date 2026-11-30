@@ -248,6 +248,33 @@ public class McpQueryFeedbackTests
         Assert.Null(Assert.Single(tram.Matches).Operator);
     }
 
+    [Fact]
+    public async Task AStationIsFoundByItsShortOrLongName_AndATownsMainStationComesFirst()
+    {
+        var context = await SeedAsync();
+        context.Stations.AddRange(
+            new OVDB_database.Models.Station { Id = 101, OsmId = 9101, Name = "Freiburg-Herdern", Lattitude = 48.01, Longitude = 7.85 },
+            new OVDB_database.Models.Station { Id = 102, OsmId = 9102, Name = "Freiburg Messe/Universität", Lattitude = 48.01, Longitude = 7.83 },
+            new OVDB_database.Models.Station { Id = 103, OsmId = 9103, Name = "Freiburg (Breisgau) Hauptbahnhof", Lattitude = 47.997, Longitude = 7.841 },
+            new OVDB_database.Models.Station { Id = 104, OsmId = 9104, Name = "Freiburg-St. Georgen", Lattitude = 47.98, Longitude = 7.82 });
+        await context.SaveChangesAsync();
+        var tools = await OverviewToolsAsync(context);
+
+        var longName = await tools.Resolve(As(Me), "station", "Oberhausen Hauptbahnhof");
+        var town = await tools.Resolve(As(Me), "station", "Freiburg");
+
+        Assert.Equal("Oberhausen Hbf", Assert.Single(longName.Matches).Name);
+        Assert.Equal(103, town.Matches[0].Id);
+    }
+
+    [Theory]
+    [InlineData("Köln Hbf", new[] { "köln hbf", "köln hauptbahnhof" })]
+    [InlineData("Utrecht CS", new[] { "utrecht cs", "utrecht centraal" })]
+    [InlineData("Amsterdam Centraal", new[] { "amsterdam centraal", "amsterdam cs" })]
+    [InlineData("Zwolle", new[] { "zwolle" })]
+    public void AStationNameIsSearchedInItsShortAndLongSpelling(string query, string[] spellings) =>
+        Assert.Equal(spellings, NameMatch.StationSpellings(query));
+
     [Theory]
     [InlineData("52:", "52")]
     [InlineData(" RE 5 : ", "RE 5")]

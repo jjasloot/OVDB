@@ -418,6 +418,27 @@ public class McpEndToEndTests
         }
     }
 
+    private sealed class FixedTime(DateTimeOffset now) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => now;
+    }
+
+    [Theory]
+    [InlineData("2026-11-30", "from 2025-01-01 to 2025-11-30", "from 2026-01-01 to 2026-11-30")]
+    [InlineData("2028-02-29", "from 2027-01-01 to 2027-02-28", "from 2028-01-01 to 2028-02-29")]
+    public void AYearNotOverIsComparedWithTheSamePartOfTheYearBefore(string today, string before, string now)
+    {
+        var prompts = new OV_DB.Mcp.Prompts.OvdbPrompts(new FixedTime(DateTimeOffset.Parse(today + "T12:00:00Z", System.Globalization.CultureInfo.InvariantCulture)));
+
+        var thisYear = ((TextContentBlock)prompts.YearInReview().Messages.Single().Content).Text;
+        var lastYear = ((TextContentBlock)prompts.YearInReview((int.Parse(today[..4], System.Globalization.CultureInfo.InvariantCulture) - 1).ToString(System.Globalization.CultureInfo.InvariantCulture)).Messages.Single().Content).Text;
+
+        Assert.Contains(before, thisYear);
+        Assert.Contains(now, thisYear);
+        Assert.Contains("Never set the months so far against a whole year", thisYear);
+        Assert.DoesNotContain("same part", lastYear);
+    }
+
     [Fact]
     public async Task AToolErrorReachesTheModelWithItsMessage()
     {

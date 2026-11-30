@@ -550,7 +550,7 @@ public class DiagramDataService(OVDBDatabaseContext dbContext, TripQueryService 
         var view = ViewAround(track.Select(p => new Coordinate(p.Lon, p.Lat)));
         // The planned line first, the user's own routes over it: where they already rode it shows
         // solid, what would be new stays dashed.
-        var colour = Colour(relation.Tags.GetValueOrDefault("colour")) ?? PlannedColour;
+        var colour = Colour(relation.Tags.GetValueOrDefault("colour")) is { } own && Visible(own) ? own : PlannedColour;
         var lines = new List<DiagramLine> { new(track, colour, Dashed: true) };
         var drawnRoutes = 0;
         foreach (var route in await LoadLinesAsync(routeIds.Take(MaxRoutes).ToList(), cancellationToken))
@@ -834,6 +834,21 @@ public class DiagramDataService(OVDBDatabaseContext dbContext, TripQueryService 
                 yield return piece;
             }
         }
+    }
+
+    /// <summary>
+    /// Whether a line's own colour shows as a dashed line on the light canvas: Amsterdam's metro 54
+    /// is a yellow that vanishes there. At least 2:1 contrast with white, by relative luminance.
+    /// </summary>
+    public static bool Visible(string hex)
+    {
+        static double Channel(string hex, int at)
+        {
+            var value = Convert.ToInt32(hex.Substring(at, 2), 16) / 255.0;
+            return value <= 0.03928 ? value / 12.92 : Math.Pow((value + 0.055) / 1.055, 2.4);
+        }
+        var luminance = 0.2126 * Channel(hex, 1) + 0.7152 * Channel(hex, 3) + 0.0722 * Channel(hex, 5);
+        return 1.05 / (luminance + 0.05) >= 2.0;
     }
 
     private static string? Colour(string? value)

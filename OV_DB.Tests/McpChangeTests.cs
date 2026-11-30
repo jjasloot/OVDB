@@ -531,11 +531,14 @@ public class McpImportRouteTests
         var rig = await SetUpAsync();
         var line = new NetTopologySuite.Geometries.LineString([new(6.194, 52.145), new(6.716, 51.968)]);
         rig.Context.Routes.AddRange(
-            new Route { RouteId = 60, Name = "RE 99 Zutphen - Winterswijk", NameNL = "RE 99 Zutphen - Winterswijk", CalculatedDistance = 44, Share = Guid.NewGuid(), LineString = line },
+            new Route { RouteId = 60, Name = "RE 99 Zutphen - Winterswijk", NameNL = "RE 99 Zutphen - Winterswijk", OperatingCompany = "Arriva", CalculatedDistance = 44, Share = Guid.NewGuid(), LineString = line },
+            // The same number elsewhere, by another operator: not this line.
+            new Route { RouteId = 62, Name = "Lijn RE 99 Somewhere", NameNL = "Lijn RE 99 Somewhere", LineNumber = "RE 99", OperatingCompany = "Keolis", CalculatedDistance = 12, Share = Guid.NewGuid(), LineString = line },
             new Route { RouteId = 61, Name = "Winterswijk – Zutphen", NameNL = "Winterswijk – Zutphen", From = "Winterswijk", To = "Zutphen", CalculatedDistance = 44, Share = Guid.NewGuid(), LineString = line });
         rig.Context.RoutesMaps.AddRange(
             new RouteMap { RouteMapId = 60, RouteId = 60, MapId = MainMap },
-            new RouteMap { RouteMapId = 61, RouteId = 61, MapId = MainMap });
+            new RouteMap { RouteMapId = 61, RouteId = 61, MapId = MainMap },
+            new RouteMap { RouteMapId = 62, RouteId = 62, MapId = MainMap });
         await rig.Context.SaveChangesAsync();
 
         var (prepared, _) = await PrepareAsync(rig);
@@ -543,6 +546,7 @@ public class McpImportRouteTests
         Assert.Contains(prepared.Warnings, w => w.StartsWith("The user has a route of line RE 99 with no start and end set: \"RE 99 Zutphen - Winterswijk\" (route 60"));
         Assert.Contains(prepared.Warnings, w => w.StartsWith("The user has a route between these ends that runs the other way: \"Winterswijk – Zutphen\" (route 61"));
         Assert.DoesNotContain(prepared.Warnings, w => w.Contains("(route 61") && w.Contains("the same way"));
+        Assert.DoesNotContain(prepared.Warnings, w => w.Contains("(route 62"));
     }
 
     [Fact]
@@ -910,6 +914,25 @@ public class McpCheckInFitTests
 
         Assert.Contains(prepared.Warnings, w => w.StartsWith("The route runs Arnhem Centraal → Oberhausen Hbf, and the check-in the other way"));
     }
+
+    [Fact]
+    public async Task ACheckInsNoteIsShown_AndSaidNotToBeKept()
+    {
+        var rig = await SetUpAsync(CheckInJson("ICE 121", 95000).Replace("\"body\": \"\"", "\"body\": \"maar wel ICM\""), 777001, "6c1b8a52-1f0e-4a4e-9c34-111111111111", new DateTime(2026, 8, 1, 8, 12, 0));
+
+        var prepared = await rig.Tools.PrepareAddTrip(As(Me), ArnhemOberhausen, traewelling_status_id: "777001");
+
+        Assert.StartsWith("\"maar wel ICM\" — not saved with the trip", prepared.Details["check_in_note"]);
+    }
+
+    [Theory]
+    [InlineData("#FCFB05", false)]
+    [InlineData("#FFFFFF", false)]
+    [InlineData("#8E24AA", true)]
+    [InlineData("#00A0E0", true)]
+    [InlineData("#FF6600", true)]
+    public void ALinesOwnColourIsUsedOnlyWhereItShows(string colour, bool visible) =>
+        Assert.Equal(visible, OV_DB.Mcp.Rendering.DiagramDataService.Visible(colour));
 
     [Fact]
     public async Task ARouteWithoutEndsSaysSo_InsteadOfComparingNothing()

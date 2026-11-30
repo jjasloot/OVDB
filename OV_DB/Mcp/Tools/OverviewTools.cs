@@ -230,9 +230,10 @@ public class OverviewTools(OVDBDatabaseContext dbContext, TripQueryService trips
         }
 
         var stations = dbContext.Stations.AsNoTracking().Where(s => !s.Hidden);
+        var spellings = text == null ? [] : NameMatch.StationSpellings(text);
         if (text != null)
         {
-            stations = stations.Where(NameMatch.Contains<Station>(s => s.Name, text));
+            stations = stations.Where(NameMatch.ContainsAny<Station>(s => s.Name, spellings));
         }
         if (onlyVisited)
         {
@@ -251,9 +252,15 @@ public class OverviewTools(OVDBDatabaseContext dbContext, TripQueryService trips
         }
         else
         {
-            var lowered = text!.ToLowerInvariant();
+            // The name itself first; then, for a town, its main station ahead of the suburban halts
+            // that share its name ("Freiburg (Breisgau) Hauptbahnhof" before "Freiburg-Herdern").
+            var lowered = text!.Trim().ToLowerInvariant();
             stations = stations
-                .OrderBy(s => s.Name.ToLower() == lowered ? 0 : s.Name.ToLower().StartsWith(lowered) ? 1 : 2)
+                .OrderBy(s => spellings.Contains(s.Name.ToLower()) ? 0
+                    : s.Name.ToLower().StartsWith(lowered) && (s.Name.ToLower().Contains("hauptbahnhof") || s.Name.ToLower().Contains("centraal")
+                        || s.Name.ToLower().EndsWith(" hbf") || s.Name.ToLower().Contains("central") || s.Name.ToLower().Contains("hlavní nádraží")) ? 1
+                    : s.Name.ToLower().StartsWith(lowered) ? 2
+                    : 3)
                 .ThenBy(s => s.Name.Length)
                 .ThenBy(s => s.Name);
         }

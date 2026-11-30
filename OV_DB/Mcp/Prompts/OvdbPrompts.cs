@@ -33,21 +33,34 @@ public class OvdbPrompts(TimeProvider timeProvider)
             throw new McpException($"'{year}' is not a year up to {today.Year}.");
         }
         var soFar = which == today.Year ? $" (so far: up to {today:yyyy-MM-dd})" : "";
+        var compare = which == today.Year
+            ? $"""
+              1. {which} is not over, so compare it with the same part of {which - 1}: query_trips with filter
+                 from {which - 1}-01-01 to {SameDayLastYear(today):yyyy-MM-dd}, and with filter from {which}-01-01 to {today:yyyy-MM-dd}
+                 (two calls, no group_by: the totals). Never set the months so far against a whole year; the
+                 {which - 1} full-year total (from {which - 1}-01-01 to {which - 1}-12-31) is context at most.
+              """
+            : $"""
+              1. query_trips with filter from {which - 1}-01-01 to {which}-12-31 and group_by 'year': the totals of {which} and
+                 {which - 1} in one call.
+              """;
         return Prompt($"My {which} in review", $"""
             Give me a review of my travel in {which}{soFar}, from OVDB.
 
             How to go about it:
-            1. query_trips with filter from {which - 1}-01-01 to {which}-12-31 and group_by 'year': the totals of {which} and
-               {which - 1} in one call. Compare trips and km. Compare hours only when both years have a similar
-               trips_without_duration; otherwise leave hours out of the comparison and say why.
+            {compare}
+               Compare trips and km. Compare hours only when both have a similar trips_without_duration; otherwise
+               leave hours out of the comparison and say why.
             2. query_trips for {which} grouped by 'month' (limit 12), by 'route_type', by 'country' (limit 50) and by
                'operator' (limit 10). If a result says it is truncated, say so rather than leaving groups out silently.
                With overlapping groups (countries, operators), quote 'total' for the overall figure, never a sum. Leave
                '(no operator)' out of the operators (walks, rides and the like), or say what it is.
             3. Records for {which}: query_trips listing trips with sort 'longest' (limit 3), sort 'speed_kmh' (limit 3) and
                sort 'arrival_delay_min' (limit 3, the worst delays). Leave out a record the data does not have.
-            4. query_trips for {which} grouped by 'line_number' (limit 10): the lines ridden most often. Leave out
-               '(no line number)', or say what it is.
+            4. query_trips for {which} grouped by 'line_number+operator' (limit 15): the lines ridden most often. A short
+               number like '2' or '9' is another line in every town, hence the operator. Count a joint service once
+               (IC 77 run by NS and DB shows twice), and leave out '(no line number)' and kinds of train that are no
+               line ('RE', 'IC', 'Intercity'), or say what they are.
             5. get_achievements: mention what is dated {which}. It dates only the latest tier of each achievement, on the
                default map, so say that the list may be incomplete.
             6. render_map with subject 'trips' and the same date filter, to show the year at a glance.
@@ -61,6 +74,10 @@ public class OvdbPrompts(TimeProvider timeProvider)
             Only use figures the tools returned.
             """);
     }
+
+    /// <summary>The same date a year earlier; 28 February for the 29th.</summary>
+    private static DateTime SameDayLastYear(DateTime day) =>
+        new(day.Year - 1, day.Month, Math.Min(day.Day, DateTime.DaysInMonth(day.Year - 1, day.Month)));
 
     [McpServerPrompt(Name = "new_stations_near", Title = "New stations near …")]
     [Description("Lines around a station or town: by train, ranked by how many of their stations are new to you; by tram, bus and the like, the ones you have not ridden. No timetables: where, not when.")]
@@ -78,7 +95,8 @@ public class OvdbPrompts(TimeProvider timeProvider)
             1. resolve with kind 'station' and query '{where}'. For a town, take its main station (Hauptbahnhof, Hbf,
                Centraal, or the station named just like the town) even when it is not listed first, and name the other
                matches. Ask me only when two different towns fit (Freiburg im Breisgau and Fribourg/Freiburg in
-               Switzerland, say) or you cannot tell which station is the main one.
+               Switzerland, say) or you cannot tell which station is the main one. If nothing matches, try the town
+               name alone; if the main station is not on the first page, ask for the next (offset) rather than guess.
             """;
         string Lookups(int searches, int lines) => $"""
             OpenStreetMap lookups are limited to {OsmLineService.LookupsPerMinute} a minute (the line search used
@@ -99,8 +117,9 @@ public class OvdbPrompts(TimeProvider timeProvider)
                 2. osm_find_lines with that station_id, route_type 'train' and limit 100. A line comes once per direction
                    and variant: keep one relation per line (ref).
                 3. Prefer stopping services (S-Bahn, RS, RB, Sprinter, TER, Regio, stoptrein): they call at more stations
-                   than intercities. For at most five lines, osm_line_stops: the stops where I have no visit at all, and
-                   which of them are OVDB stations.
+                   than intercities. Before spending a lookup on a line, resolve its far end (free): a line ending where I
+                   have got off before is less likely to have new stations. For at most five lines, osm_line_stops: the
+                   stops where I have no visit at all, and which of them are OVDB stations.
                 4. Count each station once. Lines share stops: rank the lines by new stations, and for each line below the
                    first, say how many it adds beyond the lines above it. A stop that maps to another name of a station I
                    have used (a border station's two national names, say) is not new.
@@ -125,13 +144,17 @@ public class OvdbPrompts(TimeProvider timeProvider)
             {findStation}
             2. osm_find_lines with that station_id, route_type '{kind}' and limit 100. In a city not every line calls at
                the main station: take the network these lines belong to and search again with that network and
-               route_type '{kind}' (limit 100). A line comes once per direction and variant: keep one relation per line
-               (ref).
-            3. Which of these lines I have ridden: resolve with kind 'operator' and the lines' operator, then query_trips
-               with filter operators [its id] and group_by 'route_type+line_number' — my type for these may have its own
-               name ('Rail' for trams, say). Without that operator in OVDB, use filter near (the station's lat and lng,
-               radius_m 5000) instead. A key like '2/12' counts for both lines, and 'M52' is line 52. A line I have no
-               trips on is new as a whole. If I have no {kind} trips there at all, say so: then every line is new.
+               route_type '{kind}' (limit 100). Keep every line from the first search. A network can cover a whole region
+               ('Twente' is far more than Enschede): from it add only lines that start, end or are named in the town, and
+               if the result says it was cut short, say so. A line comes once per direction and variant: keep one
+               relation per line (ref).
+            3. Which of these lines I have ridden, by place: query_trips with filter near (the station's lat and lng,
+               radius_m 5000) and group_by 'route_type+line_number' — my type for these may have its own name ('Rail' for
+               trams, say). Not by operator: a regional operator (Arriva, Keolis, Qbuzz, Transdev) runs the same numbers
+               in other towns, and a line I rode under an earlier operator still counts as ridden. A key like '2/12'
+               counts for both lines, 'M52' is line 52, and a route with no line number may carry it in its name ('6
+               Enschede CS - Boekelo'). A line I have no trips on is new as a whole. If I have no {kind} trips there at
+               all, say so: then every line is new.
             4. For at most four lines I have not ridden, osm_line_stops: where each runs and its stops. Count a stop once
                even when it is listed twice (one per platform). Rank the lines by stops, and for each line below the
                first, say how many stops it adds beyond the lines above it.
@@ -206,6 +229,7 @@ public class OvdbPrompts(TimeProvider timeProvider)
                are old history or recent gaps. Do not list their routes.
             4. Line numbers: lacks ['line_number'] with the public-transport route types, group_by 'route_type', then by
                'year'. Some services have no number at all (UK trains, funiculars, specials): a note, not a must-fix.
+               Point out routes whose name starts with a number ('ICE 25: …') but have none set: that one is known.
             5. To name the routes, only for a gap that exists: the same lacks filter with route_types [the public-transport
                types], group_by 'route' — only the routes with the gap, each with its link.
             6. For the one or two properties I use most: query_trips with filter properties [{key, missing: true}] and the
@@ -219,7 +243,9 @@ public class OvdbPrompts(TimeProvider timeProvider)
 
             If I ask about one kind of transport ("mainly the trains"), add it to every call: train_only true for trains,
             otherwise route_types. train_only includes the cable and rack railways I count as trains, and "buses" may or
-            may not include rail-replacement and on-demand types: say which types you counted.
+            may not include rail-replacement and on-demand types: say which types you counted. If I ask about a period
+            ("the last two years", "since the summer"), add from and to to every call, say which dates you took, and
+            skip the counts by year.
 
             Report per kind of gap how many trips it affects, with a few examples and their links.
             A missing trip property can be fixed from here, but propose a value only when every comparable trip (same

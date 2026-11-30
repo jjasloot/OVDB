@@ -144,7 +144,7 @@ public class ImportRouteChange(
                 ", so there is nothing to import: OVDB only takes a route's geometry from OpenStreetMap. Another relation of the same line (the other direction, a variant) may have it.");
         }
 
-        var existing = await SimilarRoutesAsync(userId, line, dutch, cancellationToken);
+        var existing = await SimilarRoutesAsync(userId, line, routeTypeId, dutch, cancellationToken);
         warnings.AddRange(existing);
         if (relation.Tags.TryGetValue("fixme", out var fixme) && !string.IsNullOrWhiteSpace(fixme))
         {
@@ -214,6 +214,7 @@ public class ImportRouteChange(
             Add("trip_properties", tripRequest.Properties.Count == 0 ? null : string.Join("; ", tripRequest.Properties.Select(p => p.Value != null ? $"{p.Key}: {p.Value}" : $"{p.Key}: {(p.Bool == true ? "yes" : "no")}")));
             Add("imports_check_in", checkIn == null ? null
                 : $"{tripRequest.TraewellingStatusId}: {checkIn.Transport?.LineName} {checkIn.Transport?.Origin?.Name} → {checkIn.Transport?.Destination?.Name} (it leaves the Träwelling inbox)");
+            Add("check_in_note", AddTripChange.NoteLine(checkIn));
         }
 
         var withTrip = tripRequest == null ? "" : $", and add a trip on it on {McpLookups.Day(tripRequest.Date)}";
@@ -234,7 +235,7 @@ public class ImportRouteChange(
     }
 
     /// <summary>Routes the user already has that look like this one: importing it again is rarely what is wanted.</summary>
-    private async Task<List<string>> SimilarRoutesAsync(int userId, OSMLineDTO line, bool dutch, CancellationToken cancellationToken)
+    private async Task<List<string>> SimilarRoutesAsync(int userId, OSMLineDTO line, int routeTypeId, bool dutch, CancellationToken cancellationToken)
     {
         var owned = dbContext.Routes.AsNoTracking().Where(r => r.RouteMaps.Any(rm => rm.Map.UserId == userId));
         var warnings = new List<string>();
@@ -262,17 +263,36 @@ public class ImportRouteChange(
             }
         }
 
-        // A route of the same line with no ends set says nothing either way by its ends: name it, to be checked by its name.
+        // A route of the same line with no ends set says nothing either way by its ends: name it, to be
+        // checked by its name. Line numbers recur in every town, so only one of the same operator (when
+        // OpenStreetMap names it), else of the same type: GVB metro 54 is not Arriva's bus 54 in Geleen.
         if (!string.IsNullOrWhiteSpace(line.Ref))
         {
             var reference = line.Ref.Trim().ToLowerInvariant();
-            var unset = await owned
+            var candidates = await owned
                 .Where(r => r.From == null || r.From == "" || r.To == null || r.To == "")
                 .Where(r => (r.LineNumber != null && r.LineNumber.Trim().ToLower() == reference)
                     || r.Name.ToLower().StartsWith(reference + ":") || r.Name.ToLower().StartsWith(reference + " "))
-                .Select(r => new { r.RouteId, r.Name, r.NameNL, r.LineNumber, Trips = r.RouteInstances.Count })
-                .Take(5)
+                .Select(r => new
+                {
+                    r.RouteId, r.Name, r.NameNL, r.LineNumber, r.RouteTypeId, r.OperatingCompany,
+                    OperatorIds = r.Operators.Select(o => o.Id).ToList(),
+                    Trips = r.RouteInstances.Count
+                })
+                .Take(50)
                 .ToListAsync(cancellationToken);
+            var lineOperator = string.IsNullOrWhiteSpace(line.Operator) ? null : line.Operator.Trim();
+            var operatorIds = candidates.SelectMany(c => c.OperatorIds).Distinct().ToList();
+            var operatorNames = lineOperator == null || operatorIds.Count == 0 ? []
+                : (await dbContext.Operators.AsNoTracking().Where(o => operatorIds.Contains(o.Id)).ToListAsync(cancellationToken))
+                    .ToDictionary(o => o.Id, o => o.Names ?? []);
+            bool SameOperator(string? name) => name != null && lineOperator != null
+                && (NameMatch.Contains(name, lineOperator) || NameMatch.Contains(lineOperator, name));
+            var unset = candidates
+                .Where(c => lineOperator == null
+                    ? c.RouteTypeId == routeTypeId
+                    : SameOperator(c.OperatingCompany) || c.OperatorIds.Any(id => operatorNames.GetValueOrDefault(id, []).Any(SameOperator)))
+                .Take(5);
             foreach (var r in unset.Where(r => seen.Add(r.RouteId)))
             {
                 warnings.Add($"The user has a route of line {line.Ref.Trim()} with no start and end set: {Describe(r.RouteId, r.Name, r.NameNL, r.LineNumber, r.Trips)}. " +

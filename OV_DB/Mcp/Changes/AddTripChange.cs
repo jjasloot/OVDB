@@ -287,6 +287,7 @@ public class AddTripChange(
         Add("also_on_maps", ownMaps.Count == 0 ? null : string.Join(", ", ownMaps.Select(m => m.Name)));
         Add("imports_check_in", checkIn == null ? null
             : $"{request.TraewellingStatusId}: {checkIn.Transport?.LineName} {checkIn.Transport?.Origin?.Name} → {checkIn.Transport?.Destination?.Name} (it leaves the Träwelling inbox)");
+        Add("check_in_note", NoteLine(checkIn));
 
         var times = start.HasValue ? $", {start:HH:mm}" + (end.HasValue ? $"–{end:HH:mm}" : "") : "";
         var preview = new ChangePreview
@@ -302,6 +303,10 @@ public class AddTripChange(
         };
         return (request, preview);
     }
+
+    /// <summary>The text written with a check-in, and that it is not kept: neither does the app's own import.</summary>
+    public static string? NoteLine(TrawellingTripDto? checkIn) => string.IsNullOrWhiteSpace(checkIn?.Body) ? null
+        : $"\"{checkIn.Body.Trim()}\" — not saved with the trip; put it in a property if it should be kept.";
 
     /// <summary>A check-in still waiting in the inbox, by the id traewelling_inbox gave; refused when it is not waiting.</summary>
     public async Task<(TrawellingTripDto CheckIn, TraewellingStatusKey Key)> WaitingCheckInAsync(int userId, string statusId, CancellationToken cancellationToken)

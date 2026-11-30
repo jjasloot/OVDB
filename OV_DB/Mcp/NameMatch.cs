@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Linq.Expressions;
 
@@ -31,6 +32,47 @@ public static class NameMatch
             body = body == null ? one : Expression.OrElse(body, one);
         }
         return Expression.Lambda<Func<T, bool>>(body ?? Expression.Constant(false), parameter);
+    }
+
+    /// <summary>Whether one column contains any of several queries: a name and its other spellings.</summary>
+    public static Expression<Func<T, bool>> ContainsAny<T>(Expression<Func<T, string>> selector, IEnumerable<string> queries)
+    {
+        Expression body = null;
+        foreach (var query in queries)
+        {
+            var one = Contains(selector, query).Body;
+            body = body == null ? one : Expression.OrElse(body, one);
+        }
+        return Expression.Lambda<Func<T, bool>>(body ?? Expression.Constant(false), selector.Parameters);
+    }
+
+    // The short and long forms a station's name is written in: "Köln Hbf" is "Köln Hauptbahnhof".
+    private static readonly (string Short, string Long)[] StationWords =
+    [
+        ("hbf", "hauptbahnhof"), ("hbf.", "hauptbahnhof"), ("bf", "bahnhof"), ("bf.", "bahnhof"), ("cs", "centraal"), ("c.s.", "centraal")
+    ];
+
+    /// <summary>
+    /// A station query and the same with each short or long station word swapped for the other,
+    /// lowercased: "Köln Hbf" also searches "köln hauptbahnhof", "Utrecht CS" also "utrecht centraal".
+    /// </summary>
+    public static List<string> StationSpellings(string query)
+    {
+        var words = query.Trim().ToLowerInvariant().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        var spellings = new List<string> { string.Join(' ', words) };
+        for (var i = 0; i < words.Length; i++)
+        {
+            // Short to long for every short form; long to short only once ("cs", not also "c.s.").
+            var swaps = StationWords.Where(w => w.Short == words[i]).Select(w => w.Long)
+                .Concat(StationWords.Where(w => w.Long == words[i]).Select(w => w.Short).Take(1));
+            foreach (var swapped in swaps)
+            {
+                var other = (string[])words.Clone();
+                other[i] = swapped;
+                spellings.Add(string.Join(' ', other));
+            }
+        }
+        return spellings.Distinct().ToList();
     }
 
     /// <summary>The in-memory counterpart, for values that are not columns (an operator's list of names).</summary>
