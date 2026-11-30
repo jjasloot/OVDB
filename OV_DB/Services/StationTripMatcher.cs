@@ -96,6 +96,14 @@ public interface IStationTripMatcher
     Task<IReadOnlyList<StationCandidate>> FindStationsForRouteAsync(int userId, int routeId, CancellationToken cancellationToken = default);
     Task<IReadOnlyList<StationCandidate>> MatchStopsAsync(IEnumerable<StopPoint> stops, CancellationToken cancellationToken = default);
     /// <summary>
+    /// Routes (any user's: scope them by their trips) passing within <paramref name="radiusMetres"/>
+    /// of a point, with the nearest approach of each. For places that are no station — a viaduct, a
+    /// tunnel, a border.
+    /// </summary>
+    Task<IReadOnlyDictionary<int, double>> FindRoutesNearAsync(double lattitude, double longitude, double radiusMetres, CancellationToken cancellationToken = default);
+    /// <summary>The station at each end of these routes, where one lies within 300 m of the end; null where none does.</summary>
+    Task<IReadOnlyDictionary<int, (int? Start, int? End)>> RouteEndStationsAsync(IReadOnlyCollection<int> routeIds, CancellationToken cancellationToken = default);
+    /// <summary>
     /// The same match kept per stop: for each stop, in the order given, the station it is — or null
     /// where it is none. For a caller that shows the calling pattern itself rather than the
     /// stations it adds up to.
@@ -153,6 +161,53 @@ public class StationTripMatcher(OVDBDatabaseContext dbContext, IMatcherIndexCach
 
     public async Task<IReadOnlyList<TripCandidate>> FindTripsForStationAsync(int userId, int stationId, CancellationToken cancellationToken = default) =>
         (await FindStationTripsAsync(userId, stationId, cancellationToken)).Offered;
+
+    public async Task<IReadOnlyDictionary<int, double>> FindRoutesNearAsync(double lattitude, double longitude, double radiusMetres, CancellationToken cancellationToken = default)
+    {
+        var index = await GetRouteIndexAsync(cancellationToken);
+        var nearest = new Dictionary<int, double>();
+        foreach (var segment in index.Segments.Query(BoxAround(lattitude, longitude, radiusMetres)))
+        {
+            var distance = DistanceToSegmentMetres(lattitude, longitude, segment);
+            if (distance <= radiusMetres && (!nearest.TryGetValue(segment.RouteId, out var best) || distance < best))
+            {
+                nearest[segment.RouteId] = distance;
+            }
+        }
+        return nearest;
+    }
+
+    public async Task<IReadOnlyDictionary<int, (int? Start, int? End)>> RouteEndStationsAsync(IReadOnlyCollection<int> routeIds, CancellationToken cancellationToken = default)
+    {
+        var routes = await GetRouteIndexAsync(cancellationToken);
+        var stations = await GetStationIndexAsync(cancellationToken);
+
+        int? Nearest(double lattitude, double longitude)
+        {
+            int? best = null;
+            var bestDistance = ProximityMetres;
+            foreach (var station in stations.Stations.Query(BoxAround(lattitude, longitude, ProximityMetres)))
+            {
+                var distance = DistanceMetres(lattitude, longitude, station.Lattitude, station.Longitude);
+                if (distance <= bestDistance)
+                {
+                    best = station.StationId;
+                    bestDistance = distance;
+                }
+            }
+            return best;
+        }
+
+        var ends = new Dictionary<int, (int? Start, int? End)>();
+        foreach (var routeId in routeIds.Distinct())
+        {
+            if (routes.Endpoints.TryGetValue(routeId, out var line))
+            {
+                ends[routeId] = (Nearest(line.Y1, line.X1), Nearest(line.Y2, line.X2));
+            }
+        }
+        return ends;
+    }
 
     public async Task<StationTrips> FindStationTripsAsync(int userId, int stationId, CancellationToken cancellationToken = default)
     {

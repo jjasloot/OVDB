@@ -113,7 +113,7 @@ public class StationFacts(OVDBDatabaseContext dbContext, IStationTripMatcher mat
         Start = McpLookups.LocalTime(candidate.StartTime),
         Route = candidate.RouteName,
         RouteId = candidate.RouteId,
-        Ends = string.IsNullOrWhiteSpace(candidate.From) && string.IsNullOrWhiteSpace(candidate.To) ? null : $"{candidate.From} – {candidate.To}",
+        Ends = TripQueryService.Ends(candidate.From, candidate.To),
         Type = McpLookups.Pick(dutch, candidate.RouteTypeName, candidate.RouteTypeNameNL),
         Evidence = evidence,
         Link = lookups.RouteTripsLink(candidate.RouteId)

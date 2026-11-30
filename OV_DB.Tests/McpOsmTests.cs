@@ -524,19 +524,20 @@ public class McpLineDiagramTests
     }
 
     [Fact]
-    public async Task ThePlannedLineIsDashed_OnTopOfTheUsersOwnRoutes()
+    public async Task ThePlannedLineIsDashed_UnderTheUsersOwnRoutes()
     {
         var (data, _, _) = await SetUpAsync();
 
         var subject = await data.ForLineAsync(Me, Relation, null, null, null, default);
 
-        var planned = subject.Request.Lines[^1];
+        var planned = subject.Request.Lines[0];
         Assert.True(planned.Dashed);
         Assert.Equal("#00A0E0", planned.Colour);
         Assert.Equal(TrackPoints, planned.Points.Count);
-        // The user's own routes that reach these stations, solid and muted, drawn first.
-        Assert.NotEmpty(subject.Request.Lines.SkipLast(1));
-        Assert.All(subject.Request.Lines.SkipLast(1), line => Assert.False(line.Dashed));
+        // The user's own routes that reach these stations, solid and muted, drawn over it: where
+        // they already have a route the line shows solid, what would be new stays dashed.
+        Assert.NotEmpty(subject.Request.Lines.Skip(1));
+        Assert.All(subject.Request.Lines.Skip(1), line => Assert.False(line.Dashed));
         Assert.Equal(2, subject.Routes);
         Assert.Equal("line RE 99 (OpenStreetMap)", subject.Request.Legend[0].Label);
         Assert.True(subject.Request.Legend[0].Dashed);
@@ -558,8 +559,8 @@ public class McpLineDiagramTests
         Assert.Equal(DiagramStationStyle.Passed, Named("Lichtenvoorde-Groenlo").Style);
         Assert.Equal(DiagramStationStyle.GotOnOff, Named("Winterswijk").Style);
         Assert.Equal(DiagramStationStyle.NotVisited, Named("Hengelo").Style);
-        // The two ends are always named; what the ride would add comes before what is already known.
-        Assert.Equal(["Dieren", "Hengelo"], subject.Request.Stations.Where(s => s.MustLabel).Select(s => s.Name));
+        // A short line names every stop; what the ride would add comes before what is already known.
+        Assert.All(subject.Request.Stations, s => Assert.True(s.MustLabel));
         Assert.True(Named("Lichtenvoorde-Groenlo").Priority < Named("Zutphen").Priority);
         Assert.Contains(subject.Request.Legend, entry => entry.Station == DiagramStationStyle.Passed);
         Assert.Contains(subject.Request.Legend, entry => entry.Station == DiagramStationStyle.Plain);

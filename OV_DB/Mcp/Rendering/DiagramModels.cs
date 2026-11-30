@@ -25,7 +25,8 @@ public enum DiagramStationStyle
 /// <param name="Colour">Stroke colour as #RRGGBB.</param>
 /// <param name="Dashed">A planned line rather than a ridden one.</param>
 /// <param name="Badge">Short text in a disc at the middle of the line, e.g. a journey's leg number.</param>
-public sealed record DiagramLine(IReadOnlyList<DiagramPoint> Points, string Colour, bool Dashed = false, string? Badge = null);
+/// <param name="Offset">Pixels to shift the line sideways (right of its direction when positive), so lines on one track show side by side.</param>
+public sealed record DiagramLine(IReadOnlyList<DiagramPoint> Points, string Colour, bool Dashed = false, string? Badge = null, float Offset = 0f);
 
 /// <param name="Priority">Lower is labelled first when labels compete for room.</param>
 /// <param name="MustLabel">Always gets a label, whatever the crowding.</param>

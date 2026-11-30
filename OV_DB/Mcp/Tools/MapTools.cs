@@ -27,10 +27,12 @@ public class MapTools(OVDBDatabaseContext dbContext, DiagramDataService data, ID
     [McpServerTool(Name = "render_map", Title = "Draw a diagram", ReadOnly = true, Idempotent = true, OpenWorld = true)]
     [Description(
         "Draws a picture (PNG) of the user's travel: a diagram, not a map — lines and station names on a plain canvas, no " +
-        "background. subject 'trips': the routes of the trips matching 'filter' (same filter as query_trips), coloured by " +
-        "route type, with the stations the user visited along them. subject 'journey': one day ('date') or given trips " +
-        "('trip_ids'), legs numbered in the order ridden, with times at the stations. subject 'stations': the given " +
-        "'station_ids' coloured by whether the user has been there (got on/off, visited, or not), with their lines nearby. " +
+        "background. subject 'trips': the routes of the trips matching 'filter' (same filter as query_trips, so dates, " +
+        "near, regions all work), coloured by route type, with the stations the user visited along them and the named ends of " +
+        "walks and other non-rail routes; with a regions filter the picture is cut to those regions. subject 'journey': one " +
+        "day ('date') or given trips ('trip_ids'), legs numbered in the order ridden, with times at the stations. subject " +
+        "'stations': the given 'station_ids', or every station of one 'region_id', coloured by the user's own record " +
+        "(got on/off, stopped, or not visited), over the user's own routes there (other railway lines are not drawn). " +
         "subject 'line': a line from OpenStreetMap ('osm_relation_id' from osm_find_lines, optionally the section 'from_stop' to " +
         "'to_stop') drawn dashed over the user's own routes, its stops coloured by what is known of the user there — the " +
         "picture to go with line_history. " +
@@ -43,6 +45,7 @@ public class MapTools(OVDBDatabaseContext dbContext, DiagramDataService data, ID
         [Description("For subject 'journey': the day, YYYY-MM-DD. For subject 'line': the line as OpenStreetMap had it that day (leave out for now).")] string? date = null,
         [Description("For subject 'journey', instead of date: the trips to draw (at most 50).")] int[]? trip_ids = null,
         [Description("For subject 'stations': station ids from resolve (at most 50).")] int[]? station_ids = null,
+        [Description("For subject 'stations', instead of station_ids: every station of this region (from resolve, kind 'region'), up to 3000.")] int? region_id = null,
         [Description("For subject 'line': the relation's id, from osm_find_lines.")] long? osm_relation_id = null,
         [Description("For subject 'line': first stop of a section, an osm_stop_id from osm_line_stops.")] long? from_stop = null,
         [Description("For subject 'line': last stop of the section.")] long? to_stop = null,
@@ -72,7 +75,7 @@ public class MapTools(OVDBDatabaseContext dbContext, DiagramDataService data, ID
 
         // Same question, same data: same picture. The data version makes a new trip or a newly
         // marked station show up at once rather than after the cache's five minutes.
-        var key = JsonSerializer.Serialize(new { userId, what, filter, date, trip_ids, station_ids, osm_relation_id, from_stop, to_stop, budget, dark, version = await DataVersionAsync(userId, cancellationToken) });
+        var key = JsonSerializer.Serialize(new { userId, what, filter, date, trip_ids, station_ids, region_id, osm_relation_id, from_stop, to_stop, budget, dark, version = await DataVersionAsync(userId, cancellationToken) });
         if (cache.TryGet<CallToolResult>(key, out var cached))
         {
             return cached;
@@ -84,7 +87,7 @@ public class MapTools(OVDBDatabaseContext dbContext, DiagramDataService data, ID
             "trips" => await data.ForTripsAsync(userId, filter, dutch, cancellationToken),
             "journey" => await data.ForJourneyAsync(userId, date, trip_ids, dutch, cancellationToken),
             "line" => await data.ForLineAsync(userId, osm_relation_id, from_stop, to_stop, date, cancellationToken),
-            _ => await data.ForStationsAsync(userId, station_ids, cancellationToken)
+            _ => await data.ForStationsAsync(userId, station_ids, cancellationToken, region_id)
         };
 
         DiagramResult image;

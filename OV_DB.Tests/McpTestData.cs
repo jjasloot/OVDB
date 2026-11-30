@@ -175,7 +175,7 @@ internal static class McpTestData
         new(context, await StationFactsAsync(context), Lookups(context));
 
     public static async Task<OverviewTools> OverviewToolsAsync(OVDBDatabaseContext context) =>
-        new(context, await TripsAsync(context), Lookups(context));
+        new(context, await TripsAsync(context), await MatcherAsync(context), Lookups(context));
 
     private static Region Region(int id, string name, string nameNL, int? parent, string flag) => new()
     {

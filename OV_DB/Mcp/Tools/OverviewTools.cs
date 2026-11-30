@@ -2,6 +2,7 @@
 using Microsoft.EntityFrameworkCore;
 using ModelContextProtocol;
 using ModelContextProtocol.Server;
+using OV_DB.Services;
 using OVDB_database.Database;
 using OVDB_database.Models;
 using System;
@@ -17,13 +18,14 @@ namespace OV_DB.Mcp.Tools;
 #pragma warning disable IDE1006, CA1707 // snake_case tool parameters: see TripTools
 
 [McpServerToolType]
-public class OverviewTools(OVDBDatabaseContext dbContext, TripQueryService trips, McpLookups lookups)
+public class OverviewTools(OVDBDatabaseContext dbContext, TripQueryService trips, IStationTripMatcher matcher, McpLookups lookups)
 {
     private static readonly string[] Kinds = ["station", "operator", "route", "region", "map", "property"];
 
     [McpServerTool(Name = "get_profile", Title = "Travel profile", ReadOnly = true, Idempotent = true, OpenWorld = false)]
     [Description(
-        "Start here. The user's vocabulary in one call: their maps and route types (with the ids the query_trips filter takes), " +
+        "Start here. The user's vocabulary in one call: their maps (each with its trips, km and first and last date — a map is " +
+        "often one trip away or one theme) and route types (with the ids the query_trips filter takes), " +
         "how many trips they have and over which dates, the trip properties (tags) they use, how many stations they have " +
         "visited, and whether Träwelling is connected. Trips are counted once each, even when they are on several maps.")]
     public async Task<ProfileResult> GetProfile(ClaimsPrincipal? user, CancellationToken cancellationToken = default)
@@ -78,6 +80,13 @@ public class OverviewTools(OVDBDatabaseContext dbContext, TripQueryService trips
             })
             .SingleOrDefaultAsync(cancellationToken);
 
+        // Per map: its trips (through its routes, or put on it directly), each once per map.
+        var all = await trips.LoadAsync(userId, null, cancellationToken);
+        var (routeMaps, tripMaps, _) = await trips.MapsOfTripsAsync(userId, dutch, cancellationToken);
+        var perMap = all.Trips
+            .SelectMany(t => routeMaps[t.RouteId].Concat(tripMaps[t.TripId]).Distinct().Select(mapId => (MapId: mapId, Trip: t)))
+            .ToLookup(pair => pair.MapId, pair => pair.Trip);
+
         var connected = !string.IsNullOrWhiteSpace(account.TrawellingAccessToken);
         return new ProfileResult
         {
@@ -88,6 +97,10 @@ public class OverviewTools(OVDBDatabaseContext dbContext, TripQueryService trips
                 Name = McpLookups.Pick(dutch, m.Name, m.NameNL),
                 Default = m.Default ? true : null,
                 Completed = m.Completed ? true : null,
+                Trips = perMap[m.MapId].Count(),
+                Km = McpLookups.Km(perMap[m.MapId].Sum(t => t.DistanceKm)),
+                First = McpLookups.Day(perMap[m.MapId].Select(t => (DateTime?)t.Date).Min()),
+                Last = McpLookups.Day(perMap[m.MapId].Select(t => (DateTime?)t.Date).Max()),
                 Link = lookups.MapLink(m.MapGuid)
             }).ToList(),
             RouteTypes = types.Select(t => new ProfileRouteType
@@ -132,21 +145,27 @@ public class OverviewTools(OVDBDatabaseContext dbContext, TripQueryService trips
     [McpServerTool(Name = "resolve", Title = "Find by name", ReadOnly = true, Idempotent = true, OpenWorld = false)]
     [Description(
         "Turn a name into ids, before using them in query_trips or station_history. Returns candidates with what tells them " +
-        "apart: for a station its region and whether (and how) the user has visited it; for a region its path " +
-        "(country › province); for an operator all its spellings; for a route its line number, ends, type and trip count. " +
-        "Matching is case-insensitive on part of the name. Several matches is normal — pick by the details, or ask the user.")]
+        "apart: for a station its region, 'visited' (the user's own record: got_on_off, stopped, visited_undated = marked " +
+        "but not dated, or no) and 'trips' (how many of the user's trips start, end or pass within 300 m — so 'no' with trips " +
+        "means a route of theirs runs there, not that they never came by; station_history says how); for a region its path " +
+        "(country › province); for an operator all its spellings; for a route its line number, ends, type and trip count; for a " +
+        "property its yes/no counts and most used values. Matching is case-insensitive on part of the name. Several matches is " +
+        "normal — pick by the details, or ask the user. Long lists come in pages: pass offset for the next one.")]
     public async Task<ResolveResult> Resolve(
         ClaimsPrincipal? user,
         [Description("What to look for: station, operator, route (one of the user's own routes), region, map, or property (a trip property/tag key).")] string kind,
         [Description("Name, or part of it. May be left out for every kind but station, to list what there is (most used first).")] string? query = null,
         [Description("Stations only: latitude to search around. With near_lng, results are ordered by distance, and query may be left out to get the nearest stations.")] double? near_lat = null,
         [Description("Stations only: longitude to search around.")] double? near_lng = null,
-        [Description("Most candidates to return. Default 10, at most 50.")] int? limit = null,
+        [Description("Most candidates to return. Default 10, at most 100.")] int? limit = null,
+        [Description("Skip this many candidates: for the next page of a long list (total says how many there are).")] int? offset = null,
+        [Description("Stations only: just the ones the user has a visit record for.")] bool? only_visited = null,
         CancellationToken cancellationToken = default)
     {
         var userId = lookups.Begin(user);
         var dutch = await lookups.PrefersDutchAsync(userId, cancellationToken);
-        var max = Math.Clamp(limit ?? 10, 1, 50);
+        var max = Math.Clamp(limit ?? 10, 1, MaxResolve);
+        var skip = Math.Max(0, offset ?? 0);
         var text = string.IsNullOrWhiteSpace(query) ? null : query.Trim();
         var normalisedKind = kind?.Trim().ToLowerInvariant() switch
         {
@@ -158,42 +177,46 @@ public class OverviewTools(OVDBDatabaseContext dbContext, TripQueryService trips
         switch (normalisedKind)
         {
             case "station":
-                await StationsAsync(result, userId, text, near_lat, near_lng, max, dutch, cancellationToken);
+                await StationsAsync(result, userId, text, near_lat, near_lng, skip, max, only_visited == true, dutch, cancellationToken);
                 break;
             case "operator":
-                await OperatorsAsync(result, userId, text, max, cancellationToken);
+                await OperatorsAsync(result, userId, text, skip, max, cancellationToken);
                 break;
             case "route":
-                await RoutesAsync(result, userId, text, max, dutch, cancellationToken);
+                await RoutesAsync(result, userId, text, skip, max, dutch, cancellationToken);
                 break;
             case "region":
-                await RegionsAsync(result, text, max, dutch, cancellationToken);
+                await RegionsAsync(result, text, skip, max, dutch, cancellationToken);
                 break;
             case "map":
-                await MapsAsync(result, userId, text, max, dutch, cancellationToken);
+                await MapsAsync(result, userId, text, skip, max, dutch, cancellationToken);
                 break;
             case "property":
-                await PropertiesAsync(result, userId, text, max, cancellationToken);
+                await PropertiesAsync(result, userId, text, skip, max, cancellationToken);
                 break;
             default:
                 throw new McpException($"kind must be one of: {string.Join(", ", Kinds)}.");
         }
 
         result.Returned = result.Matches.Count;
+        result.Offset = skip > 0 ? skip : null;
         if (result.Total == 0)
         {
             result.Hint = text == null
                 ? "Nothing to list."
                 : $"No {normalisedKind} matches '{text}'. Try a shorter part of the name, or its local spelling.";
         }
-        else if (result.Total > result.Returned)
+        else if (result.Total > skip + result.Returned)
         {
-            result.Hint = $"Showing {result.Returned} of {result.Total}. Use a longer query, or raise limit (max 50).";
+            result.Hint = $"Showing {skip + 1}–{skip + result.Returned} of {result.Total}. Pass offset {skip + result.Returned} for the next page" +
+                (text == null ? "." : $", or a longer query (limit goes up to {MaxResolve}).");
         }
         return result;
     }
 
-    private async Task StationsAsync(ResolveResult result, int userId, string? text, double? nearLat, double? nearLng, int max, bool dutch, CancellationToken cancellationToken)
+    public const int MaxResolve = 100;
+
+    private async Task StationsAsync(ResolveResult result, int userId, string? text, double? nearLat, double? nearLng, int skip, int max, bool onlyVisited, bool dutch, CancellationToken cancellationToken)
     {
         var near = nearLat.HasValue && nearLng.HasValue;
         if (nearLat.HasValue != nearLng.HasValue)
@@ -209,6 +232,10 @@ public class OverviewTools(OVDBDatabaseContext dbContext, TripQueryService trips
         if (text != null)
         {
             stations = stations.Where(NameMatch.Contains<Station>(s => s.Name, text));
+        }
+        if (onlyVisited)
+        {
+            stations = stations.Where(s => s.StationVisits.Any(v => v.UserId == userId));
         }
         result.Total = await stations.CountAsync(cancellationToken);
 
@@ -230,7 +257,7 @@ public class OverviewTools(OVDBDatabaseContext dbContext, TripQueryService trips
                 .ThenBy(s => s.Name);
         }
 
-        var page = await stations.Take(max)
+        var page = await stations.Skip(skip).Take(max)
             .Select(s => new { s.Id, s.Name, s.Lattitude, s.Longitude, s.Special })
             .ToListAsync(cancellationToken);
         var ids = page.Select(s => s.Id).ToList();
@@ -243,6 +270,22 @@ public class OverviewTools(OVDBDatabaseContext dbContext, TripQueryService trips
             .Where(v => v.UserId == userId && ids.Contains(v.StationId))
             .ToDictionaryAsync(v => v.StationId, cancellationToken);
         var regions = await lookups.RegionsAsync(cancellationToken);
+
+        // How many of the user's trips reach each station: what keeps "visited: no" from reading as
+        // "never been near". Only from an index already built — waiting for one is station_history's job.
+        Dictionary<int, int>? reaching = null;
+        if (page.Count > 0 && await matcher.IsRouteIndexWarmAsync(cancellationToken))
+        {
+            reaching = [];
+            foreach (var station in page)
+            {
+                reaching[station.Id] = (await matcher.FindStationTripsAsync(userId, station.Id, cancellationToken)).Offered.Count;
+            }
+        }
+        else if (page.Count > 0)
+        {
+            result.Hint = "'trips' is missing: OVDB is rebuilding its station index. station_history says how the user's trips reach a station.";
+        }
 
         result.Matches = page.Select(s =>
         {
@@ -258,12 +301,13 @@ public class OverviewTools(OVDBDatabaseContext dbContext, TripQueryService trips
                 Lng = Math.Round(s.Longitude, 5),
                 DistanceKm = near ? Math.Round(Haversine(nearLat!.Value, nearLng!.Value, s.Lattitude, s.Longitude), 1) : null,
                 Visited = visit == null ? "no" : McpLookups.VisitLevel(visit),
+                Trips = reaching?.GetValueOrDefault(s.Id),
                 Note = s.Special ? "special station (not counted in region totals)" : null
             };
         }).ToList();
     }
 
-    private async Task OperatorsAsync(ResolveResult result, int userId, string? text, int max, CancellationToken cancellationToken)
+    private async Task OperatorsAsync(ResolveResult result, int userId, string? text, int skip, int max, CancellationToken cancellationToken)
     {
         // The names are one converted column, so they are matched in memory: there are hundreds of
         // operators, not thousands.
@@ -278,11 +322,13 @@ public class OverviewTools(OVDBDatabaseContext dbContext, TripQueryService trips
         var matching = operators
             .Where(o => o.Names.Count > 0)
             .Where(o => text == null ? routesPer.ContainsKey(o.Id) : o.Names.Any(n => NameMatch.Contains(n, text)))
-            .OrderByDescending(o => routesPer.GetValueOrDefault(o.Id))
+            // An exact name first ("NS" before "TraNSdev"), then the most used.
+            .OrderBy(o => text != null && o.Names.Any(n => string.Equals(n.Trim(), text, StringComparison.OrdinalIgnoreCase)) ? 0 : 1)
+            .ThenByDescending(o => routesPer.GetValueOrDefault(o.Id))
             .ThenBy(o => o.Names[0], StringComparer.OrdinalIgnoreCase)
             .ToList();
         result.Total = matching.Count;
-        result.Matches = matching.Take(max).Select(o => new ResolveItem
+        result.Matches = matching.Skip(skip).Take(max).Select(o => new ResolveItem
         {
             Id = o.Id,
             Name = o.Names[0],
@@ -291,7 +337,7 @@ public class OverviewTools(OVDBDatabaseContext dbContext, TripQueryService trips
         }).ToList();
     }
 
-    private async Task RoutesAsync(ResolveResult result, int userId, string? text, int max, bool dutch, CancellationToken cancellationToken)
+    private async Task RoutesAsync(ResolveResult result, int userId, string? text, int skip, int max, bool dutch, CancellationToken cancellationToken)
     {
         var routes = dbContext.Routes.AsNoTracking()
             .Where(r => r.RouteMaps.Any(rm => rm.Map.UserId == userId));
@@ -304,6 +350,8 @@ public class OverviewTools(OVDBDatabaseContext dbContext, TripQueryService trips
         var page = await routes
             .OrderByDescending(r => r.RouteInstances.Count())
             .ThenBy(r => r.Name)
+            .ThenBy(r => r.RouteId)
+            .Skip(skip)
             .Take(max)
             .Select(r => new
             {
@@ -325,7 +373,7 @@ public class OverviewTools(OVDBDatabaseContext dbContext, TripQueryService trips
         {
             Id = r.RouteId,
             Name = McpLookups.Pick(dutch, r.Name, r.NameNL),
-            Detail = string.IsNullOrWhiteSpace(r.From) && string.IsNullOrWhiteSpace(r.To) ? null : $"{r.From} – {r.To}",
+            Detail = TripQueryService.Ends(r.From, r.To),
             LineNumber = string.IsNullOrWhiteSpace(r.LineNumber) ? null : r.LineNumber,
             Type = r.TypeName == null ? null : McpLookups.Pick(dutch, r.TypeName, r.TypeNameNL),
             Km = McpLookups.Km(r.Km),
@@ -335,7 +383,7 @@ public class OverviewTools(OVDBDatabaseContext dbContext, TripQueryService trips
         }).ToList();
     }
 
-    private async Task RegionsAsync(ResolveResult result, string? text, int max, bool dutch, CancellationToken cancellationToken)
+    private async Task RegionsAsync(ResolveResult result, string? text, int skip, int max, bool dutch, CancellationToken cancellationToken)
     {
         var regions = await lookups.RegionsAsync(cancellationToken);
         var matching = regions.All
@@ -345,7 +393,7 @@ public class OverviewTools(OVDBDatabaseContext dbContext, TripQueryService trips
             .ThenBy(r => McpLookups.Pick(dutch, r.Name, r.NameNL), StringComparer.OrdinalIgnoreCase)
             .ToList();
         result.Total = matching.Count;
-        result.Matches = matching.Take(max).Select(r => new ResolveItem
+        result.Matches = matching.Skip(skip).Take(max).Select(r => new ResolveItem
         {
             Id = r.Id,
             Name = McpLookups.Pick(dutch, r.Name, r.NameNL),
@@ -355,7 +403,7 @@ public class OverviewTools(OVDBDatabaseContext dbContext, TripQueryService trips
         }).ToList();
     }
 
-    private async Task MapsAsync(ResolveResult result, int userId, string? text, int max, bool dutch, CancellationToken cancellationToken)
+    private async Task MapsAsync(ResolveResult result, int userId, string? text, int skip, int max, bool dutch, CancellationToken cancellationToken)
     {
         var maps = dbContext.Maps.AsNoTracking().Where(m => m.UserId == userId);
         if (text != null)
@@ -363,7 +411,7 @@ public class OverviewTools(OVDBDatabaseContext dbContext, TripQueryService trips
             maps = maps.Where(NameMatch.AnyContains<Map>(text, m => m.Name, m => m.NameNL));
         }
         result.Total = await maps.CountAsync(cancellationToken);
-        var page = await maps.OrderBy(m => m.OrderNr).Take(max)
+        var page = await maps.OrderBy(m => m.OrderNr).ThenBy(m => m.MapId).Skip(skip).Take(max)
             .Select(m => new { m.MapId, m.MapGuid, m.Name, m.NameNL, m.Default, Routes = m.RouteMaps.Count() })
             .ToListAsync(cancellationToken);
         result.Matches = page.Select(m => new ResolveItem
@@ -376,7 +424,7 @@ public class OverviewTools(OVDBDatabaseContext dbContext, TripQueryService trips
         }).ToList();
     }
 
-    private async Task PropertiesAsync(ResolveResult result, int userId, string? text, int max, CancellationToken cancellationToken)
+    private async Task PropertiesAsync(ResolveResult result, int userId, string? text, int skip, int max, CancellationToken cancellationToken)
     {
         var properties = dbContext.RouteInstanceProperties.AsNoTracking()
             .Where(p => p.RouteInstance.Route.RouteMaps.Any(rm => rm.Map.UserId == userId));
@@ -386,12 +434,12 @@ public class OverviewTools(OVDBDatabaseContext dbContext, TripQueryService trips
         }
         var keys = await properties
             .GroupBy(p => p.Key)
-            .Select(g => new { Key = g.Key, Trips = g.Count(), YesNo = g.Count(p => p.Bool != null) })
+            .Select(g => new { Key = g.Key, Trips = g.Count(), YesNo = g.Count(p => p.Bool != null), Yes = g.Count(p => p.Bool == true), No = g.Count(p => p.Bool == false) })
             .OrderByDescending(g => g.Trips)
             .ToListAsync(cancellationToken);
         result.Total = keys.Count;
 
-        var page = keys.Take(max).ToList();
+        var page = keys.Skip(skip).Take(max).ToList();
         var pageKeys = page.Select(k => k.Key).ToList();
         var values = await dbContext.RouteInstanceProperties.AsNoTracking()
             .Where(p => p.RouteInstance.Route.RouteMaps.Any(rm => rm.Map.UserId == userId))
@@ -406,8 +454,11 @@ public class OverviewTools(OVDBDatabaseContext dbContext, TripQueryService trips
             Name = k.Key,
             Type = k.YesNo == k.Trips ? "yes/no" : k.YesNo == 0 ? "text" : "mixed",
             Trips = k.Trips,
-            CommonValues = commonValues[k.Key].OrderByDescending(v => v.Trips).Take(5).Select(v => $"{v.Value} ({v.Trips})").ToList() is { Count: > 0 } list ? list : null,
-            DistinctValues = commonValues[k.Key].Count() is > 0 and var distinct ? distinct : null
+            Yes = k.YesNo > 0 ? k.Yes : null,
+            No = k.YesNo > 0 ? k.No : null,
+            CommonValues = commonValues[k.Key].OrderByDescending(v => v.Trips).Take(10).Select(v => $"{v.Value} ({v.Trips})").ToList() is { Count: > 0 } list ? list : null,
+            DistinctValues = commonValues[k.Key].Count() is > 0 and var distinct ? distinct : null,
+            Note = commonValues[k.Key].Count() > 10 ? "More values than shown: query_trips with group_by 'property:" + k.Key + "' lists them all with counts." : null
         }).ToList();
     }
 
@@ -444,6 +495,10 @@ public sealed class ProfileMap
     public string Name { get; set; } = "";
     public bool? Default { get; set; }
     public bool? Completed { get; set; }
+    public int Trips { get; set; }
+    public double Km { get; set; }
+    public string? First { get; set; }
+    public string? Last { get; set; }
     public string? Link { get; set; }
 }
 
@@ -493,6 +548,8 @@ public sealed class ResolveResult
     public string? Query { get; set; }
     public int Total { get; set; }
     public int Returned { get; set; }
+    /// <summary>Where this page starts, when it is not the first.</summary>
+    public int? Offset { get; set; }
     public List<ResolveItem> Matches { get; set; } = [];
     public string? Hint { get; set; }
 }
@@ -514,9 +571,13 @@ public sealed class ResolveItem
     /// <summary>Stations: "no", or the level of the user's visit.</summary>
     public string? Visited { get; set; }
     public double? Km { get; set; }
+    /// <summary>Routes: trips on it. Stations: the user's trips that start, end or pass within 300 m.</summary>
     public int? Trips { get; set; }
     public string? LastTrip { get; set; }
     public int? Routes { get; set; }
+    /// <summary>Properties: how many trips have it as yes, and as no.</summary>
+    public int? Yes { get; set; }
+    public int? No { get; set; }
     public List<string>? CommonValues { get; set; }
     public int? DistinctValues { get; set; }
     public string? Note { get; set; }

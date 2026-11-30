@@ -20,16 +20,28 @@ public sealed class TripFilter
     public string? From { get; set; }
     [Description("Last day to include, YYYY-MM-DD.")]
     public string? To { get; set; }
+    [Description("Only these days, YYYY-MM-DD each (at most 366): e.g. the days of a multi-day walk or trip. Combines with from/to.")]
+    public string[]? Dates { get; set; }
     [Description("Map ids (get_profile lists them). A filter, never a sum: a trip on two of these maps is still one trip.")]
     public int[]? Maps { get; set; }
     [Description("Route type ids (get_profile lists them), e.g. the user's 'Train' or 'Tram'.")]
     public int[]? RouteTypes { get; set; }
+    [Description("Only trips whose route type counts as a train (is_train in get_profile): trains, rack and cable railways and the like, as the user set them.")]
+    public bool? TrainOnly { get; set; }
     [Description("Operator ids (from resolve, kind 'operator').")]
     public int[]? Operators { get; set; }
     [Description("Region ids (from resolve, kind 'region'): trips whose route lies at least partly in one of them. A country includes its provinces.")]
     public int[]? Regions { get; set; }
+    [Description("'any' (default): in at least one of the regions. 'all': in every one of them — e.g. trips that crossed from Germany into Czechia.")]
+    public string? RegionsMatch { get; set; }
     [Description("Station ids (from resolve, kind 'station'), at most 20: trips whose route starts, ends or passes within 300 m of one of them. Each trip then says how it is tied to the station.")]
     public int[]? Stations { get; set; }
+    [Description("'any' (default): reaching at least one of the stations. 'all': reaching every one — two stations give the trips between them (or through both).")]
+    public string? StationsMatch { get; set; }
+    [Description("Trips whose route passes within radius_m of a point: a viaduct, tunnel, bridge or border with no station nearby.")]
+    public TripPointFilter? Near { get; set; }
+    [Description("Leave out trips shorter than this many km (very short hops swamp 'slowest' rankings).")]
+    public double? MinKm { get; set; }
     [Description("Route ids (from resolve, kind 'route').")]
     public int[]? Routes { get; set; }
     [Description("Exact line number, e.g. 'RE 19' or '22'.")]
@@ -38,6 +50,16 @@ public sealed class TripFilter
     public TripPropertyFilter[]? Properties { get; set; }
     [Description("'traewelling' for trips imported from Träwelling, 'manual' for the rest.")]
     public string? Source { get; set; }
+}
+
+public sealed class TripPointFilter
+{
+    [Description("Latitude, WGS 84.")]
+    public double Lat { get; set; }
+    [Description("Longitude, WGS 84.")]
+    public double Lng { get; set; }
+    [Description("How close the route must pass, in metres. Default 300, at most 5000.")]
+    public double? RadiusM { get; set; }
 }
 
 public sealed class TripPropertyFilter
@@ -108,7 +130,10 @@ public class TripQueryService(OVDBDatabaseContext dbContext, IStationTripMatcher
     public const int MaxStationsInFilter = 20;
 
     public static readonly string[] GroupKeys =
-        ["year", "month", "weekday", "hour", "route_type", "operator", "country", "region", "route", "line_number"];
+        ["year", "month", "day", "weekday", "hour", "route_type", "operator", "country", "region", "route", "line_number", "map", "station", "property:<key>"];
+
+    public const int MaxDates = 366;
+    public const double MaxNearMetres = 5000;
 
     public const string CountingRule =
         "Each trip once, also when it is on several maps. km per route (its override distance, else its calculated length). " +
@@ -139,6 +164,20 @@ public class TripQueryService(OVDBDatabaseContext dbContext, IStationTripMatcher
             applied["to"] = McpLookups.Day(to);
         }
 
+        HashSet<DateTime>? days = null;
+        if (filter.Dates is { Length: > 0 } dates)
+        {
+            if (dates.Length > MaxDates)
+            {
+                throw new McpException($"At most {MaxDates} dates in one filter; got {dates.Length}.");
+            }
+            days = dates.Select(d => ParseDay(d, "dates")!.Value).ToHashSet();
+            var firstDay = days.Min();
+            var afterLast = days.Max().AddDays(1);
+            query = query.Where(ri => ri.Date >= firstDay && ri.Date < afterLast);
+            applied["dates"] = days.Order().Select(McpLookups.Day).ToList();
+        }
+
         if (filter.Maps is { Length: > 0 } maps)
         {
             var mine = await dbContext.Maps.AsNoTracking()
@@ -159,6 +198,11 @@ public class TripQueryService(OVDBDatabaseContext dbContext, IStationTripMatcher
             query = query.Where(ri => ri.Route.RouteTypeId != null && types.Contains(ri.Route.RouteTypeId.Value));
             applied["route_types"] = types;
         }
+        if (filter.TrainOnly == true)
+        {
+            query = query.Where(ri => ri.Route.RouteType != null && ri.Route.RouteType.IsTrain);
+            applied["train_only"] = true;
+        }
         if (filter.Operators is { Length: > 0 } operators)
         {
             query = query.Where(ri => ri.Route.Operators.Any(o => operators.Contains(o.Id)));
@@ -170,6 +214,16 @@ public class TripQueryService(OVDBDatabaseContext dbContext, IStationTripMatcher
             // id already covers its provinces.
             query = query.Where(ri => ri.Route.Regions.Any(r => regions.Contains(r.Id)));
             applied["regions"] = regions;
+            if (Match(filter.RegionsMatch, "regions_match") == "all" && regions.Distinct().Count() > 1)
+            {
+                // A route carries every level it crosses, so "in all of them" is a subset test on its regions.
+                // One EXISTS per region: a local list in All() does not translate on every database.
+                foreach (var id in regions.Distinct())
+                {
+                    query = query.Where(ri => ri.Route.Regions.Any(r => r.Id == id));
+                }
+                applied["regions_match"] = "all";
+            }
         }
         if (filter.Routes is { Length: > 0 } routes)
         {
@@ -253,11 +307,44 @@ public class TripQueryService(OVDBDatabaseContext dbContext, IStationTripMatcher
 
         Dictionary<int, List<TripStationMatch>>? stationMatches = null;
         var notes = new List<string>();
+        if (days != null)
+        {
+            trips = trips.Where(t => days.Contains(t.Date.Date)).ToList();
+        }
+        if (filter.MinKm is { } minKm)
+        {
+            trips = trips.Where(t => t.DistanceKm >= minKm).ToList();
+            applied["min_km"] = minKm;
+        }
+        if (filter.Near is { } near)
+        {
+            var radius = near.RadiusM ?? 300;
+            if (radius <= 0 || radius > MaxNearMetres)
+            {
+                throw new McpException($"near.radius_m must be between 1 and {MaxNearMetres:0}.");
+            }
+            if (near.Lat is < -90 or > 90 || near.Lng is < -180 or > 180)
+            {
+                throw new McpException("near needs lat between -90 and 90 and lng between -180 and 180.");
+            }
+            await StationEvidence.EnsureIndexAsync(matcher, warmupQueue, userId, cancellationToken);
+            var passing = await matcher.FindRoutesNearAsync(near.Lat, near.Lng, radius, cancellationToken);
+            trips = trips.Where(t => passing.ContainsKey(t.RouteId)).ToList();
+            applied["near"] = $"{near.Lat.ToString("0.#####", CultureInfo.InvariantCulture)}, {near.Lng.ToString("0.#####", CultureInfo.InvariantCulture)} within {radius:0} m";
+            notes.Add("near: the route's line passes within the radius (from geometry simplified to about 50 m); that the user rode that part of the route is assumed, not recorded.");
+        }
         if (filter.Stations is { Length: > 0 } stations)
         {
             (stationMatches, var withheld) = await MatchStationsAsync(userId, stations, cancellationToken);
-            trips = trips.Where(t => stationMatches.ContainsKey(t.TripId)).ToList();
+            var allOf = Match(filter.StationsMatch, "stations_match") == "all";
+            var needed = stations.Distinct().Count();
+            trips = trips.Where(t => stationMatches.TryGetValue(t.TripId, out var reached)
+                && (!allOf || reached.Select(r => r.StationId).Distinct().Count() == needed)).ToList();
             applied["stations"] = stations;
+            if (allOf)
+            {
+                applied["stations_match"] = "all";
+            }
             notes.Add("stations filter: " + StationEvidence.Explanation);
             if (withheld > 0)
             {
@@ -269,6 +356,13 @@ public class TripQueryService(OVDBDatabaseContext dbContext, IStationTripMatcher
         set.Notes.AddRange(notes);
         return set;
     }
+
+    private static string Match(string? value, string field) => (value?.Trim().ToLowerInvariant()) switch
+    {
+        null or "" or "any" => "any",
+        "all" => "all",
+        _ => throw new McpException($"{field} must be 'any' or 'all'.")
+    };
 
     /// <summary>
     /// Which of the user's trips reach which of the given stations, and how. Through the matcher's
@@ -326,8 +420,56 @@ public class TripQueryService(OVDBDatabaseContext dbContext, IStationTripMatcher
         Func<TripRow, IEnumerable<(string Key, int? Id, string? Detail)>> keysOf;
         string? overlapNote = null;
 
+        if (groupBy.StartsWith(PropertyGroupPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            var key = groupBy[PropertyGroupPrefix.Length..].Trim();
+            if (key.Length == 0)
+            {
+                throw new McpException("group_by 'property:' needs a key, e.g. 'property:Materieel' (get_profile lists the keys).");
+            }
+            var values = await PropertyValuesAsync(userId, [key], cancellationToken);
+            keysOf = t => values.TryGetValue(t.TripId, out var set) && set.TryGetValue(key, out var list) && list.Count > 0
+                ? list.Distinct(StringComparer.OrdinalIgnoreCase).Select(v => (v, (int?)null, (string?)null))
+                : [("(not set)", null, null)];
+            overlapNote = "A trip with this property set more than once counts under each value.";
+            return Collect(trips, keysOf, overlapNote);
+        }
+
         switch (groupBy)
         {
+            case "day":
+                keysOf = t => [(McpLookups.Day(t.Date), null, t.Date.DayOfWeek.ToString())];
+                break;
+            case "map":
+            {
+                var (routeMaps, tripMaps, mapNames) = await MapsOfTripsAsync(userId, dutch, cancellationToken);
+                keysOf = t => routeMaps[t.RouteId].Concat(tripMaps[t.TripId]).Distinct()
+                    .Where(mapNames.ContainsKey)
+                    .Select(id => (mapNames[id], (int?)id, (string?)null));
+                overlapNote = "A trip on several maps counts in full under each of them.";
+                break;
+            }
+            case "station":
+            {
+                await StationEvidence.EnsureIndexAsync(matcher, warmupQueue, userId, cancellationToken);
+                var ends = await matcher.RouteEndStationsAsync(trips.Select(t => t.RouteId).Distinct().ToList(), cancellationToken);
+                var ids = ends.Values.SelectMany(e => new[] { e.Start, e.End }).Where(id => id.HasValue).Select(id => id!.Value).Distinct().ToList();
+                var names = await dbContext.Stations.AsNoTracking()
+                    .Where(st => ids.Contains(st.Id))
+                    .Select(st => new { st.Id, st.Name })
+                    .ToDictionaryAsync(st => st.Id, st => st.Name, cancellationToken);
+                keysOf = t =>
+                {
+                    var at = ends.TryGetValue(t.RouteId, out var e)
+                        ? new[] { e.Start, e.End }.Where(id => id.HasValue && names.ContainsKey(id.Value)).Select(id => id!.Value).Distinct().ToList()
+                        : [];
+                    return at.Count == 0
+                        ? [("(no station at either end)", null, null)]
+                        : at.Select(id => (names[id], (int?)id, (string?)null));
+                };
+                overlapNote = "A trip counts at both ends of its route (a station within 300 m of where the route starts or ends), so each trip is in two groups.";
+                break;
+            }
             case "year":
                 keysOf = t => [(t.Date.Year.ToString(CultureInfo.InvariantCulture), null, null)];
                 break;
@@ -391,6 +533,13 @@ public class TripQueryService(OVDBDatabaseContext dbContext, IStationTripMatcher
                 throw new McpException($"group_by must be one of: {string.Join(", ", GroupKeys)}.");
         }
 
+        return Collect(trips, keysOf, overlapNote);
+    }
+
+    public const string PropertyGroupPrefix = "property:";
+
+    private static TripGrouping Collect(IReadOnlyList<TripRow> trips, Func<TripRow, IEnumerable<(string Key, int? Id, string? Detail)>> keysOf, string? overlapNote)
+    {
         var groups = new Dictionary<(string, int?), TripGroupRow>();
         var overlap = false;
         foreach (var trip in trips)
@@ -422,12 +571,73 @@ public class TripQueryService(OVDBDatabaseContext dbContext, IStationTripMatcher
         ? groups.OrderBy(g => Array.IndexOf(Weekdays, g.Key))
         : groups.OrderBy(g => g.Key.StartsWith('(')).ThenBy(g => g.Key, StringComparer.OrdinalIgnoreCase);
 
-    public static bool HasNaturalOrder(string groupBy) => groupBy is "year" or "month" or "weekday" or "hour";
+    public static bool HasNaturalOrder(string groupBy) => groupBy is "year" or "month" or "day" or "weekday" or "hour";
 
     private static string? RouteDetail(TripRow trip)
     {
-        var ends = string.IsNullOrWhiteSpace(trip.From) && string.IsNullOrWhiteSpace(trip.To) ? null : $"{trip.From} – {trip.To}";
+        var ends = Ends(trip.From, trip.To);
         return string.IsNullOrWhiteSpace(trip.LineNumber) ? ends : ends == null ? trip.LineNumber : $"{trip.LineNumber}: {ends}";
+    }
+
+    /// <summary>A route's two ends as "from – to"; one alone when the other is not recorded, never a dangling dash.</summary>
+    public static string? Ends(string? from, string? to)
+    {
+        var start = string.IsNullOrWhiteSpace(from) ? null : from.Trim();
+        var end = string.IsNullOrWhiteSpace(to) ? null : to.Trim();
+        return start != null && end != null ? $"{start} – {end}" : start ?? end;
+    }
+
+    /// <summary>The values of these property keys per trip, for the user's trips: trip → key → values (yes/no as "yes"/"no").</summary>
+    public async Task<Dictionary<int, Dictionary<string, List<string>>>> PropertyValuesAsync(int userId, IReadOnlyCollection<string>? keys, CancellationToken cancellationToken)
+    {
+        var rows = dbContext.RouteInstanceProperties.AsNoTracking()
+            .Where(p => p.RouteInstance.Route.RouteMaps.Any(rm => rm.Map.UserId == userId));
+        if (keys != null)
+        {
+            var wanted = keys.ToList();
+            rows = rows.Where(p => wanted.Contains(p.Key));
+        }
+        var list = await rows.Select(p => new { p.RouteInstanceId, p.Key, p.Value, p.Bool }).ToListAsync(cancellationToken);
+        var result = new Dictionary<int, Dictionary<string, List<string>>>();
+        foreach (var row in list)
+        {
+            var value = !string.IsNullOrWhiteSpace(row.Value) ? row.Value.Trim() : row.Bool is { } flag ? (flag ? "yes" : "no") : null;
+            if (value == null)
+            {
+                continue;
+            }
+            if (!result.TryGetValue(row.RouteInstanceId, out var byKey))
+            {
+                result[row.RouteInstanceId] = byKey = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+            }
+            if (!byKey.TryGetValue(row.Key, out var values))
+            {
+                byKey[row.Key] = values = [];
+            }
+            values.Add(value);
+        }
+        return result;
+    }
+
+    /// <summary>Which of the user's maps each trip is on: through its route, and directly.</summary>
+    public async Task<(ILookup<int, int> RouteMaps, ILookup<int, int> TripMaps, Dictionary<int, string> Names)> MapsOfTripsAsync(int userId, bool dutch, CancellationToken cancellationToken)
+    {
+        var maps = await dbContext.Maps.AsNoTracking()
+            .Where(m => m.UserId == userId)
+            .Select(m => new { m.MapId, m.Name, m.NameNL })
+            .ToListAsync(cancellationToken);
+        var mapIds = maps.Select(m => m.MapId).ToList();
+        var routeMaps = await dbContext.RoutesMaps.AsNoTracking()
+            .Where(rm => mapIds.Contains(rm.MapId))
+            .Select(rm => new { rm.RouteId, rm.MapId })
+            .ToListAsync(cancellationToken);
+        var tripMaps = await dbContext.Set<OVDB_database.Models.RouteInstanceMap>().AsNoTracking()
+            .Where(im => mapIds.Contains(im.MapId))
+            .Select(im => new { im.RouteInstanceId, im.MapId })
+            .ToListAsync(cancellationToken);
+        return (routeMaps.ToLookup(r => r.RouteId, r => r.MapId),
+            tripMaps.ToLookup(r => r.RouteInstanceId, r => r.MapId),
+            maps.ToDictionary(m => m.MapId, m => McpLookups.Pick(dutch, m.Name, m.NameNL)));
     }
 
     /// <summary>Route → linked operators, for the user's routes.</summary>

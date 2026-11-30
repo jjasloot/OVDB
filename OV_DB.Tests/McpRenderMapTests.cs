@@ -51,9 +51,14 @@ public class McpDiagramDataTests
         var tramOnly = await data.ForTripsAsync(Me, new TripFilter { RouteTypes = [Tram] }, dutch: false, default);
 
         // Lichtenvoorde lies on a drawn line, but only someone else visited it; Hengelo is nowhere near.
-        Assert.Equal(["Arnhem Centraal", "Dieren", "Utrecht Centraal", "Winterswijk", "Zutphen"], everything.Request.Stations.Select(s => s.Name).Order());
-        // The tram runs from Utrecht Centraal: the other visited stations are not on it.
-        Assert.Equal(["Utrecht Centraal"], tramOnly.Request.Stations.Select(s => s.Name));
+        Assert.Equal(["Arnhem Centraal", "Dieren", "Utrecht Centraal", "Winterswijk", "Zutphen"],
+            everything.Request.Stations.Where(s => s.Style != DiagramStationStyle.Plain).Select(s => s.Name).Order());
+        // The tram runs from Utrecht Centraal: the other visited stations are not on it. Its far end is
+        // no railway station, so it is named after the route's own end — a tram is not a train.
+        Assert.Equal(["Utrecht Centraal", "P+R Science Park"], tramOnly.Request.Stations.Select(s => s.Name));
+        Assert.Equal(DiagramStationStyle.Plain, tramOnly.Request.Stations[1].Style);
+        // Its Utrecht end is not named twice: the visited station is already there.
+        Assert.DoesNotContain(everything.Request.Stations, s => s.Style == DiagramStationStyle.Plain && s.Name == "Utrecht Centraal");
     }
 
     [Fact]
@@ -93,10 +98,11 @@ public class McpDiagramDataTests
         Assert.Equal(["1", "2", "3"], subject.Request.Lines.Select(l => l.Badge));
         string TimesAt(string name) => subject.Request.Stations.Single(s => s.Name == name).Detail;
         // Left Utrecht 09:02; in Arnhem 09:38 to 09:51; in Zutphen 10:20 to 10:31; Winterswijk 11:15.
-        Assert.Equal("09:02", TimesAt("Utrecht Centraal"));
-        Assert.Equal("09:38 / 09:51", TimesAt("Arnhem Centraal"));
-        Assert.Equal("10:20 / 10:31", TimesAt("Zutphen"));
-        Assert.Equal("11:15", TimesAt("Winterswijk"));
+        // As stays: arrived and left again; the day's first departure and last arrival say which they are.
+        Assert.Equal("dep 09:02", TimesAt("Utrecht Centraal"));
+        Assert.Equal("09:38–09:51", TimesAt("Arnhem Centraal"));
+        Assert.Equal("10:20–10:31", TimesAt("Zutphen"));
+        Assert.Equal("arr 11:15", TimesAt("Winterswijk"));
         Assert.All(subject.Request.Stations, station => Assert.True(station.MustLabel));
         Assert.Equal(4, subject.Request.Stations.Count);
     }
@@ -195,7 +201,7 @@ public class McpRenderMapToolTests
         var text = Assert.IsType<TextContentBlock>(result.Content[1]).Text;
         Assert.Contains("\"subject\":\"trips\"", text);
         Assert.Contains("\"routes\":5", text);
-        Assert.Contains("\"stations_drawn\":5", text);
+        Assert.Contains("\"stations_drawn\":6", text);
         Assert.Contains("\"stations_labelled\":2", text);
         Assert.Contains("Train", text);
     }

@@ -15,11 +15,11 @@ namespace OV_DB.Tests;
 public class McpTripQueryTests
 {
     private static async Task<TripQueryResult> QueryAsync(TripFilter filter = null, string groupBy = null,
-        string[] metrics = null, string sort = null, int? limit = null, int userId = Me)
+        string[] metrics = null, string sort = null, int? limit = null, int userId = Me, string order = null, int? offset = null, string[] showProperties = null)
     {
         var context = await SeedAsync();
         var tools = await TripToolsAsync(context);
-        return await tools.QueryTrips(As(userId), filter, groupBy, metrics, sort, limit);
+        return await tools.QueryTrips(As(userId), filter, groupBy, metrics, sort, order, limit, offset, showProperties);
     }
 
     private static TripTotals Group(TripQueryResult result, string key) => Assert.Single(result.Groups, g => g.Key == key);

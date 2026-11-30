@@ -53,12 +53,20 @@ public class TraewellingTools(OVDBDatabaseContext dbContext, ITrawellingService 
             Connected = !string.IsNullOrWhiteSpace(account.TrawellingAccessToken),
             Link = lookups.TraewellingLink()
         };
+        result.Username = account.TrawellingUsername;
         if (!result.Connected)
         {
-            result.Note = "Träwelling is not connected for this user (it is connected on the profile page), so there is no inbox.";
-            return result;
+            // What was stored while the account was connected is still worth showing; only new
+            // check-ins stop arriving.
+            result.Link = lookups.ProfileLink();
+            var anyStored = await dbContext.TrawellingInboxStatuses.AsNoTracking().AnyAsync(s => s.UserId == userId, cancellationToken);
+            if (!anyStored)
+            {
+                result.Note = "Träwelling is not connected for this user, and OVDB holds no check-ins from it. The user can connect it on their profile page (link).";
+                return result;
+            }
+            result.Note = "Träwelling is not connected for this user right now (it can be connected on the profile page, link), so nothing new arrives. Below is what OVDB stored while it was.";
         }
-        result.Username = account.TrawellingUsername;
         result.LastSyncUtc = account.TrawellingLastSweepAt?.ToString("yyyy-MM-dd'T'HH:mm'Z'", CultureInfo.InvariantCulture);
 
         if (normalised == Unimported)
@@ -69,7 +77,8 @@ public class TraewellingTools(OVDBDatabaseContext dbContext, ITrawellingService 
             result.Returned = result.Unimported.Count;
             if (unreadable > 0)
             {
-                result.Note = $"{unreadable} stored check-in(s) could not be read and are left out; opening the inbox in the app repairs them.";
+                result.Note = (result.Note == null ? "" : result.Note + " ") +
+                    $"{unreadable} stored check-in(s) could not be read and are left out; opening the inbox in the app repairs them.";
             }
         }
         else

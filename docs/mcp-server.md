@@ -239,33 +239,51 @@ the description of the tool it governs — since not every client passes instruc
 
 ### Overview and lookup
 
-**`get_profile()`** — maps (id, name, default, completed, link), the user's route types (id,
+**`get_profile()`** — maps (id, name, default, completed, link, and each map's trips, km and
+first and last date: a map is often one trip away or one theme), the user's route types (id,
 name, colour, `is_train`), first and last trip date, trip, route and km totals, the property
 keys in use (with whether each is text or yes/no), station visits by level, Träwelling
 connection state and last sync. One call and the model knows the user's vocabulary.
 
-**`resolve(kind, query?, near_lat?, near_lng?, limit?)`** — `kind` is `station`, `operator`,
-`route`, `region`, `map` or `property`. Returns candidates with what tells them apart: country
-flag and region path for stations and regions, all `Operator.Names`, a route's ends, line number,
-type and trip count, whether (and at which level) the user has visited a station. Without a
-query it lists what there is, most used first; a station search takes a query, a position, or
-both.
+**`resolve(kind, query?, near_lat?, near_lng?, limit?, offset?, only_visited?)`** — `kind` is
+`station`, `operator`, `route`, `region`, `map` or `property`. Returns candidates with what tells
+them apart: country flag and region path for stations and regions, all `Operator.Names` (an exact
+name first), a route's ends, line number, type and trip count, a property's yes/no counts and ten
+most used values, and for a station the user's visit level plus `trips`: how many of their trips
+start, end or pass within 300 m — so "not visited" does not read as "never been near" (only
+when the matcher's index is already built; resolve does not wait for it). Without a query it
+lists what there is, most used first; a station search takes a query, a position, or both.
+Up to 100 per call, with `offset` for the next page.
 
 ### Analysis
 
-**`query_trips(filter, group_by?, metrics?, sort?, limit?)`** — the workhorse.
-- `filter`: `from`/`to` dates, `maps`, `route_types`, `operators`, `regions` (with sub-regions),
-  `stations` (at most 20; a trip's route starts, ends or passes there; evidence per §5),
-  `routes`, `line_number`, `properties` (key, optional value), `source` (`traewelling`/`manual`).
-- Without `group_by`: a list of trips (date, times, route, type, operator, km, delays, link).
-- With `group_by` — `year`, `month`, `weekday`, `hour`, `route_type`, `operator`, `country`,
-  `region`, `route`, `line_number`: one row per group with `metrics` from `count`, `km`,
-  `hours`, `avg_speed_kmh`, `avg_departure_delay_min`, `avg_arrival_delay_min`, `distinct_routes`.
+**`query_trips(filter, group_by?, metrics?, sort?, order?, limit?, offset?, show_properties?)`** —
+the workhorse.
+- `filter`: `from`/`to` dates, `dates` (a list of days, at most 366), `maps`, `route_types`,
+  `train_only`, `operators`, `regions` (with sub-regions; `regions_match` `any` or `all`),
+  `stations` (at most 20; a trip's route starts, ends or passes there; evidence per §5;
+  `stations_match` `all` gives the trips between two stations), `near` (a point and a radius up
+  to 5 km, through the matcher's route index: viaducts, tunnels, borders), `min_km`, `routes`,
+  `line_number`, `properties` (key, optional value), `source` (`traewelling`/`manual`).
+- Without `group_by`: a list of trips (date, times, route, type, operator, km, hours, speed,
+  delays, countries, link; the asked-for properties; a note when a trip's date and start time
+  are on different days). Sorted by `newest`, `oldest`, `longest`, `shortest`, `km`, `hours`,
+  `speed_kmh`, `arrival_delay_min` or `departure_delay_min`, either way (`order`); trips without
+  the value come last.
+- With `group_by` — `year`, `month`, `day`, `weekday`, `hour`, `route_type`, `operator`, `country`,
+  `region`, `route`, `line_number`, `map`, `station` (the stations at a route's two ends) or
+  `property:<key>` (a property's values): one row per group with `metrics` from `count`, `km`,
+  `hours`, `avg_speed_kmh`, `avg_departure_delay_min`, `avg_arrival_delay_min`,
+  `max_arrival_delay_min`, `late_arrival_min_total` (minutes late added up, early arrivals not
+  subtracted), `distinct_routes`. Sorted by key or any metric, either way. A group of exactly one
+  trip carries that trip's id and date.
+- Both lists page with `offset`.
 - **Groups can overlap, and the result says when they do.** A route lies in every region it
   crosses, so with `country` or `region` a cross-border trip appears in each of its groups with
   its whole distance: the rows do not add up to the total. Likewise a route with two operators.
   Such a result carries `"groups_overlap": true`, the distinct total alongside, and one line
-  saying why. `year`, `month`, `weekday`, `hour`, `route_type` and `route` never overlap.
+  saying why. `year`, `month`, `day`, `weekday`, `hour`, `route_type` and `route` never overlap;
+  `map`, `station` and `property:<key>` can.
 - Punctuality needs no tool of its own: the delay metrics, grouped by operator, year or route.
 - How it runs: one narrow SQL query for the filtered trips (no geometry), aggregated in memory.
   A user has thousands of trips, not millions, and it keeps the grouping provider-neutral. The
@@ -282,7 +300,8 @@ the usual question is a handful of stations ("these five I'm considering"), and 
 beats five. Per station: the `StationVisit` (level, first dates, first trips), how many of the
 user's trips reached it by each evidence level, and the latest one. With a single id, the trips
 themselves are listed too. For a region: visited and unvisited stations with counts per visit
-level; unvisited stations reuse the query behind `StatsController.GetMissingStations`.
+level, and the same counts for each of its sub-regions (a country's provinces or cantons, best
+covered first); unvisited stations reuse the query behind `StatsController.GetMissingStations`.
 
 **`get_achievements(map?)`** — the user's achievements and progress towards the next ones, from
 the existing `AchievementService`. (Year-in-review is not a tool in v1: its logic sits inside
@@ -403,17 +422,24 @@ branch line, the wrong direction's stops — before anything is saved, and so ca
 returned as MCP image content, with a short text of what it shows (size, routes, stations
 drawn and labelled, legend, notes). `subject` is one of:
 - `trips`: the same `filter` as `query_trips`, routes coloured by their route type's `Colour`
-  (or the route's own override colour), each route once; at most 2,500 routes;
-- `journey`: a `date` or `trip_ids`, legs numbered in order;
-- `stations`: `station_ids`, coloured by visit level (unvisited ones drawn too, since that is
-  the question), with the user's own lines through them in one muted colour, cut to the area
-  the stations span;
+  (a route's own override colour only when it has no type: the legend names types), each route
+  once; at most 2,500 routes. With a `regions` filter the picture is cut to those regions'
+  outlines (simplified to about 200 m). Walks, rides and other non-rail routes get their named
+  ends drawn, since those are rarely railway stations;
+- `journey`: a `date` or `trip_ids`, legs numbered in order; a leg over track an earlier leg
+  used is drawn beside it, and a number with no free spot on its own leg goes next to it;
+- `stations`: `station_ids` (at most 50), or every station of a `region_id` (up to 3,000),
+  coloured by visit level (unvisited ones drawn too, since that is the question), with the
+  user's own routes through them in one muted colour, cut to the area (other railway lines are
+  not drawn). A station's dot is the user's record over all their travel, and the legend and
+  notes say so;
 - `line`: an OSM relation (`osm_relation_id`, optionally `from_stop`/`to_stop`) — the picture to
-  go with `line_history`. The line as mapped is dashed, in its OSM colour, on top of the user's
-  own routes that reach its stations (solid, muted, cut to the area). Stops are drawn by what
-  is known there: got on/off, visited, "a route of theirs reaches it, no visit", not visited,
-  and a plain dot for a stop that is no OVDB station. The two ends are always named; after
-  them, labels go first to the stations the ride would add.
+  go with `line_history`. The line as mapped is dashed, in its OSM colour, under the user's
+  own routes that reach its stations (solid, muted, cut to the area): where they already have a
+  route it shows solid, what would be new stays dashed. Stops are drawn by what is known there:
+  got on/off, visited, "a route of theirs reaches it, no visit", not visited, and a plain dot
+  for a stop that is no OVDB station. Up to 30 stops all are named; on a longer line the two
+  ends always are, then the stations the ride would add.
 
 **A diagram, not a map.** No background at all: the lines, the user's visited stations, a scale
 bar and a legend on a plain canvas. Orientation comes from station names, and the user's own
@@ -586,6 +612,17 @@ Usable early, risky last: nothing existing is touched until step 4.
 5. MCP prompts; production.
 6. Later: bulk route edits, OAuth for claude.ai, then the network tools once
    `network-completion` is merged.
+
+**First test with real data (2026-11-30).** A fresh Claude Code session, with a read-only token
+against a restored copy of production, answered about 40 real questions from the tool
+descriptions alone. Most worked (a year's trips away, the Pieterpad with its trains, trips by
+month and weekday, line planning). What it lacked was mostly sorting, grouping and filtering:
+smallest-first sorting, ranking single trips, tags as groups, several dates at once, trips
+through a point or between two stations, per-map and per-province overviews, paging in
+`resolve`. It also found misleading bits: diagram colours not following the legend, an error
+that blamed the wrong thing, hours rounded to 0.1, "not visited" without saying a route passes.
+All of those are now built or fixed, as described above. Not taken up: station altitude or
+extreme points (no data), bus stops as places (a bigger change), and gaps in the station list.
 
 **After every step, the same questions.** A fixed list of about fifteen real ones, asked through
 Claude Code and judged by hand — "how many km by tram in 2025, per operator?", "which stations

@@ -71,6 +71,8 @@ public sealed class DiagramRenderer(IFontLoader fontLoader) : IDiagramRenderer
     private const float HaloReach = 3.2f;
     private const float LabelMargin = 2f, CanvasEdge = 3f, LabelGap = 3f;
     private const float MaxLabelWidth = 240f;
+    /// <summary>How far a label may move from its dot to get clear of the lines, with a leader drawn to it.</summary>
+    private const float MaxLeaderReach = 60f;
 
     private const float LegendSize = 11f, LegendRowHeight = 17f, LegendPadding = 9f, LegendSample = 24f;
     private const float LegendMargin = 10f;
@@ -335,7 +337,8 @@ public sealed class DiagramRenderer(IFontLoader fontLoader) : IDiagramRenderer
     private static List<Badge> PlaceBadges(Scene scene, FontSet fonts)
     {
         var badges = new List<Badge>();
-        float[] fractions = [0.5f, 0.44f, 0.56f, 0.38f, 0.62f, 0.32f, 0.68f, 0.26f, 0.74f];
+        // From the middle outwards: legs that share track (a there-and-back day) need room for every number.
+        float[] fractions = [0.5f, 0.44f, 0.56f, 0.38f, 0.62f, 0.32f, 0.68f, 0.26f, 0.74f, 0.2f, 0.8f, 0.14f, 0.86f, 0.08f, 0.92f];
         foreach (var line in scene.Lines)
         {
             var text = line.Source.Badge?.Trim();
@@ -343,27 +346,39 @@ public sealed class DiagramRenderer(IFontLoader fontLoader) : IDiagramRenderer
             {
                 continue;
             }
-            if (text.Length > 4)
+            if (text.Length > 14)
             {
-                text = text[..4];
+                text = text[..14];
             }
             var textWidth = Measure(text, fonts.Badge);
             var halfWidth = Math.Max(BadgeRadius, textWidth / 2 + 4.5f);
+
+            bool Free(Badge candidate)
+            {
+                var area = candidate.Box.Grow(2);
+                return !scene.Nodes.Any(n => area.Intersects(n.DotBox)) && !badges.Any(b => area.Intersects(b.Box));
+            }
 
             Badge? chosen = null;
             foreach (var fraction in fractions)
             {
                 var at = PointAlong(line.Pixels, fraction);
                 var candidate = new Badge(text, at.X, at.Y, halfWidth, textWidth);
-                chosen ??= candidate;
-                var area = candidate.Box.Grow(2);
-                if (!scene.Nodes.Any(n => area.Intersects(n.DotBox)) && !badges.Any(b => area.Intersects(b.Box)))
+                if (Free(candidate))
                 {
                     chosen = candidate;
                     break;
                 }
             }
-            badges.Add(chosen!);
+            // No free spot on a short leg: the least crowded spot on the line itself. A number off its
+            // line could belong to anything, so it is never moved away from it.
+            chosen ??= fractions
+                .Select(fraction => PointAlong(line.Pixels, fraction))
+                .Select(at => new Badge(text, at.X, at.Y, halfWidth, textWidth))
+                .OrderBy(candidate => badges.Count(b => candidate.Box.Grow(2).Intersects(b.Box)))
+                .ThenBy(candidate => scene.Nodes.Count(n => candidate.Box.Grow(2).Intersects(n.DotBox)))
+                .First();
+            badges.Add(chosen);
         }
         return badges;
     }
@@ -442,18 +457,30 @@ public sealed class DiagramRenderer(IFontLoader fontLoader) : IDiagramRenderer
             var text = LabelText.Measure(node.Station, fonts, maxWidth);
             PlacedLabel? label = null;
             var bestCost = float.MaxValue;
+            var bestCrossings = 0;
             foreach (var (box, align, penalty) in Candidates(node, text))
             {
                 if (!IsFree(box, node, strictness: 0))
                 {
                     continue;
                 }
-                var cost = scene.Occupancy.Count(box.Grow(1)) + penalty;
+                var crossings = scene.Occupancy.Count(box.Grow(1));
+                var cost = crossings + penalty;
                 if (cost < bestCost)
                 {
                     bestCost = cost;
+                    bestCrossings = crossings;
                     label = new PlacedLabel(box, align, text, Leader: false);
                 }
+            }
+
+            // Every spot beside the dot runs over a line: a clear one a little further out, with a
+            // leader, reads better than text struck through.
+            if (label is not null && bestCrossings > 0 && must && NearestClearBox(node, text, MaxLeaderReach) is { } clear)
+            {
+                var align = clear.X >= node.X ? TextAlign.Left : clear.Right <= node.X ? TextAlign.Right : TextAlign.Centre;
+                label = new PlacedLabel(clear, align, text, Leader: true);
+                scene.Occupancy.Mark(new Vector2(node.X, node.Y), clear.NearestPoint(node.X, node.Y));
             }
 
             if (label is null && must)
@@ -528,6 +555,31 @@ public sealed class DiagramRenderer(IFontLoader fontLoader) : IDiagramRenderer
                 }
             }
             return true;
+        }
+
+        // A free spot that crosses no line at all, within reach of the dot.
+        Box? NearestClearBox(Node node, LabelText text, float reach)
+        {
+            const int step = 3;
+            Box? best = null;
+            var bestDistance = float.MaxValue;
+            var clearance = node.Radius + LabelGap;
+            for (var y = (int)Math.Max(CanvasEdge, node.Y - reach - text.Height); y <= node.Y + reach; y += step)
+            {
+                for (var x = (int)Math.Max(CanvasEdge, node.X - reach - text.Width); x <= node.X + reach; x += step)
+                {
+                    var box = new Box(x, y, text.Width, text.Height);
+                    var distance = box.DistanceTo(node.X, node.Y);
+                    if (distance < clearance || distance > reach || distance >= bestDistance
+                        || !IsFree(box, node, strictness: 0) || scene.Occupancy.Count(box.Grow(1)) > 0)
+                    {
+                        continue;
+                    }
+                    best = box;
+                    bestDistance = distance;
+                }
+            }
+            return best;
         }
 
         Box? NearestFreeBox(Node node, LabelText text, int strictness)
@@ -991,6 +1043,30 @@ public sealed class DiagramRenderer(IFontLoader fontLoader) : IDiagramRenderer
 
     private sealed record PixelLine(DiagramLine Source, PointF[] Pixels);
 
+    /// <summary>
+    /// The line moved sideways by a few pixels: each vertex along the average of its two segments'
+    /// normals. Crude at sharp corners, which is fine for the few pixels it is used for.
+    /// </summary>
+    private static PointF[] OffsetSideways(PointF[] points, float offset)
+    {
+        static Vector2 Normal(Vector2 a, Vector2 b)
+        {
+            var direction = b - a;
+            var length = direction.Length();
+            return length < 1e-3f ? Vector2.Zero : new Vector2(-direction.Y, direction.X) / length;
+        }
+        var shifted = new PointF[points.Length];
+        for (var i = 0; i < points.Length; i++)
+        {
+            var before = i > 0 ? Normal(points[i - 1], points[i]) : Vector2.Zero;
+            var after = i + 1 < points.Length ? Normal(points[i], points[i + 1]) : Vector2.Zero;
+            var normal = before + after;
+            normal = normal.LengthSquared() < 1e-6f ? (before == Vector2.Zero ? after : before) : Vector2.Normalize(normal);
+            shifted[i] = (Vector2)points[i] + normal * offset;
+        }
+        return shifted;
+    }
+
     /// <summary>The request in pixels: simplified lines, stations, and which cells a line runs through.</summary>
     private sealed record Scene(List<PixelLine> Lines, List<Node> Nodes, Occupancy Occupancy)
     {
@@ -1010,6 +1086,10 @@ public sealed class DiagramRenderer(IFontLoader fontLoader) : IDiagramRenderer
                     }
                 }
                 var simplified = Simplify(points, SimplifyTolerance);
+                if (line.Source.Offset != 0f && simplified.Length >= 2)
+                {
+                    simplified = OffsetSideways(simplified, line.Source.Offset);
+                }
                 pixelLines.Add(new PixelLine(line.Source, simplified));
                 for (var i = 1; i < simplified.Length; i++)
                 {

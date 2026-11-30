@@ -352,6 +352,22 @@ public class McpTraewellingInboxTests
         Assert.False(result.Connected);
         Assert.Null(result.Unimported);
         Assert.Contains("not connected", result.Note);
+        // Connecting is done on the profile page, so that is where the link goes.
+        Assert.Equal("https://ovdb.example/profile", result.Link);
+    }
+
+    [Fact]
+    public async Task WhatWasStoredStillShows_WhenTheAccountIsNoLongerConnected()
+    {
+        var (tools, context) = await SetUpAsync(connected: false);
+        context.TrawellingInboxStatuses.Add(Row(Me, 123456, TrawellingInboxState.Pending));
+        await context.SaveChangesAsync();
+
+        var result = await tools.TraewellingInbox(As(Me), "unimported");
+
+        Assert.False(result.Connected);
+        Assert.Equal("123456", Assert.Single(result.Unimported).StatusId);
+        Assert.Contains("stored while it was", result.Note);
     }
 
     [Fact]

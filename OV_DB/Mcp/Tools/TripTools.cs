@@ -19,7 +19,14 @@ namespace OV_DB.Mcp.Tools;
 public class TripTools(TripQueryService trips, McpLookups lookups)
 {
     public static readonly string[] Metrics =
-        ["count", "km", "hours", "avg_speed_kmh", "avg_departure_delay_min", "avg_arrival_delay_min", "distinct_routes"];
+        ["count", "km", "hours", "avg_speed_kmh", "avg_departure_delay_min", "avg_arrival_delay_min", "max_arrival_delay_min", "late_arrival_min_total", "distinct_routes"];
+
+    /// <summary>How single trips can be ordered, and which way each goes when 'order' is left out.</summary>
+    private static readonly Dictionary<string, bool> TripSorts = new()
+    {
+        ["newest"] = true, ["oldest"] = false, ["longest"] = true, ["shortest"] = false,
+        ["km"] = true, ["hours"] = true, ["speed_kmh"] = true, ["arrival_delay_min"] = true, ["departure_delay_min"] = true
+    };
 
     private static readonly string[] DefaultMetrics = ["count", "km", "hours"];
 
@@ -31,20 +38,34 @@ public class TripTools(TripQueryService trips, McpLookups lookups)
         "With group_by 'country', 'region' or 'operator' a trip can fall in several groups (a cross-border trip counts in " +
         "every country it crosses, with its whole distance): the result then has groups_overlap=true and the groups do not " +
         "add up to 'total' — quote 'total' for the overall figure. " +
-        "Times are local clock times at the station. Ids for the filter come from get_profile (maps, route types) and resolve.")]
+        "Times: start/end are the actual departure and arrival as the station clock showed them (local, no time zone); delays " +
+        "compare them with the timetable times where both are known. Hours are the stored duration, which accounts for a trip " +
+        "crossing time zones. A trip's 'link' opens the list of all trips on its route in the app. " +
+        "Ids for the filter come from get_profile (maps, route types) and resolve.")]
     public async Task<TripQueryResult> QueryTrips(
         ClaimsPrincipal? user,
         [Description("Which trips. Leave out for all of the user's trips.")] TripFilter? filter = null,
-        [Description("Total per group instead of listing trips: year, month, weekday, hour (of departure), route_type, operator, country, region, route, line_number.")] string? group_by = null,
-        [Description("With group_by, what to total: count, km, hours, avg_speed_kmh, avg_departure_delay_min, avg_arrival_delay_min, distinct_routes. Default: count, km, hours. Delays are minutes late against the timetable (negative = early), over the trips that have both times.")] string[]? metrics = null,
-        [Description("Listing trips: 'newest' (default), 'oldest', 'longest' (km). With group_by: 'key' (default for year/month/weekday/hour) or a metric name, largest first (default: count).")] string? sort = null,
+        [Description("Total per group instead of listing trips: year, month, day, weekday, hour (of departure), route_type, operator, country, region, route, line_number, map, station (the stations at the ends of each trip's route — a trip counts at both), or 'property:<key>' for the values of one of the user's trip properties (e.g. 'property:Materieel').")] string? group_by = null,
+        [Description("With group_by, what to total: count, km, hours, avg_speed_kmh, avg_departure_delay_min, avg_arrival_delay_min, max_arrival_delay_min, late_arrival_min_total (minutes late added up, early arrivals not subtracted), distinct_routes. Default: count, km, hours. Delays are minutes late against the timetable (negative = early), over the trips that have both times.")] string[]? metrics = null,
+        [Description("Listing trips: 'newest' (default), 'oldest', 'longest', 'shortest', or km, hours, speed_kmh, arrival_delay_min, departure_delay_min (largest first unless order is 'asc'; trips without the value come last). With group_by: 'key' (default for time groupings) or a metric name (default: count).")] string? sort = null,
+        [Description("'desc' (largest first, the default for a metric) or 'asc' (smallest first: the slowest, the least delayed, the earliest).")] string? order = null,
         [Description("Most rows to return (trips or groups). Default 50, at most 500.")] int? limit = null,
+        [Description("Skip this many rows: the next page of a long list ('truncated' says how many there are).")] int? offset = null,
+        [Description("Listing trips: also show these trip properties (keys from get_profile) for each trip, or [\"*\"] for all of them.")] string[]? show_properties = null,
         CancellationToken cancellationToken = default)
     {
         var userId = lookups.Begin(user);
         var dutch = await lookups.PrefersDutchAsync(userId, cancellationToken);
         var set = await trips.LoadAsync(userId, filter, cancellationToken);
         var max = McpLookups.Limit(limit, 50);
+        var skip = Math.Max(0, offset ?? 0);
+        var direction = (order?.Trim().ToLowerInvariant()) switch
+        {
+            null or "" => (bool?)null,
+            "desc" => true,
+            "asc" => false,
+            _ => throw new McpException("order must be 'asc' or 'desc'.")
+        };
 
         var result = new TripQueryResult
         {
@@ -56,11 +77,16 @@ public class TripTools(TripQueryService trips, McpLookups lookups)
 
         if (string.IsNullOrWhiteSpace(group_by))
         {
-            await ListAsync(result, set, sort, max, userId, dutch, cancellationToken);
+            await ListAsync(result, set, sort, direction, skip, max, show_properties, userId, dutch, cancellationToken);
         }
         else
         {
-            await GroupAsync(result, set, group_by.Trim().ToLowerInvariant(), metrics, sort, max, userId, dutch, cancellationToken);
+            // A property key keeps its case: it is matched exactly, as the user wrote it.
+            var grouping = group_by.Trim();
+            grouping = grouping.StartsWith(TripQueryService.PropertyGroupPrefix, StringComparison.OrdinalIgnoreCase)
+                ? TripQueryService.PropertyGroupPrefix + grouping[TripQueryService.PropertyGroupPrefix.Length..].Trim()
+                : grouping.ToLowerInvariant();
+            await GroupAsync(result, set, grouping, metrics, sort, direction, skip, max, userId, dutch, cancellationToken);
         }
         return result;
     }
@@ -148,7 +174,8 @@ public class TripTools(TripQueryService trips, McpLookups lookups)
                 Km = McpLookups.Km(trip.DistanceKm),
                 Hours = trip.DurationHours is { } hours ? Math.Round(hours, 2) : null,
                 DepartureDelayMin = Round(trip.DepartureDelayMinutes),
-                ArrivalDelayMin = Round(trip.ArrivalDelayMinutes)
+                ArrivalDelayMin = Round(trip.ArrivalDelayMinutes),
+                Note = DateNote(trip)
             };
 
             if (previous != null)
@@ -187,7 +214,7 @@ public class TripTools(TripQueryService trips, McpLookups lookups)
         {
             foreach (var other in new[] { second.From, second.To })
             {
-                if (!string.IsNullOrWhiteSpace(end) && string.Equals(end.Trim(), other?.Trim(), StringComparison.OrdinalIgnoreCase))
+                if (!string.IsNullOrWhiteSpace(end) && !string.IsNullOrWhiteSpace(other) && SameStationName(end, other))
                 {
                     return end.Trim();
                 }
@@ -196,19 +223,72 @@ public class TripTools(TripQueryService trips, McpLookups lookups)
         return null;
     }
 
-    private async Task ListAsync(TripQueryResult result, TripSet set, string? sort, int max, int userId, bool dutch, CancellationToken cancellationToken)
+    /// <summary>
+    /// Whether two spellings name the same station: the words of one are all in the other, ignoring
+    /// case and punctuation. "Frankfurt (Main) Hauptbahnhof" and "Frankfurt(Main), Hauptbahnhof (tief)"
+    /// are one station to a traveller; "Hengelo" and "Hengelo Oost" are not (one word is not enough).
+    /// </summary>
+    public static bool SameStationName(string a, string b)
     {
-        IEnumerable<TripRow> ordered = (sort?.Trim().ToLowerInvariant()) switch
+        static HashSet<string> Words(string name) => System.Text.RegularExpressions.Regex
+            .Split(name.ToLowerInvariant(), @"[^\p{L}\p{N}]+")
+            .Where(w => w.Length > 0)
+            .ToHashSet();
+        var x = Words(a);
+        var y = Words(b);
+        if (x.SetEquals(y))
         {
-            null or "" or "newest" => set.Trips.OrderByDescending(t => t.Date).ThenByDescending(t => t.Start ?? DateTime.MinValue),
-            "oldest" => set.Trips.OrderBy(t => t.Date).ThenBy(t => t.Start ?? DateTime.MinValue),
-            "longest" => set.Trips.OrderByDescending(t => t.DistanceKm),
-            _ => throw new McpException("When listing trips, sort must be 'newest', 'oldest' or 'longest'.")
+            return x.Count > 0;
+        }
+        var (smaller, larger) = x.Count <= y.Count ? (x, y) : (y, x);
+        return smaller.Count >= 2 && smaller.IsSubsetOf(larger);
+    }
+
+    /// <summary>A trip whose start time is on another day than its date: usually a typo in one of them.</summary>
+    private static string? DateNote(TripRow trip) =>
+        trip.Start is { } start && start.Date != trip.Date.Date
+            ? $"The trip's date ({McpLookups.Day(trip.Date)}) and its start time ({McpLookups.LocalTime(start)}) are on different days; one of them is probably wrong."
+            : null;
+
+    private async Task ListAsync(TripQueryResult result, TripSet set, string? sort, bool? direction, int skip, int max, string[]? showProperties,
+        int userId, bool dutch, CancellationToken cancellationToken)
+    {
+        var by = string.IsNullOrWhiteSpace(sort) ? "newest" : sort.Trim().ToLowerInvariant();
+        if (!TripSorts.TryGetValue(by, out var defaultDescending))
+        {
+            throw new McpException($"When listing trips, sort must be one of: {string.Join(", ", TripSorts.Keys)}.");
+        }
+        var descending = direction ?? defaultDescending;
+        Func<TripRow, double?> value = by switch
+        {
+            "newest" or "oldest" => t => (t.Start ?? t.Date).Ticks,
+            "longest" or "shortest" or "km" => t => t.DistanceKm,
+            "hours" => t => t.DurationHours is > 0 ? t.DurationHours : null,
+            "speed_kmh" => SpeedOf,
+            "arrival_delay_min" => t => t.ArrivalDelayMinutes,
+            _ => t => t.DepartureDelayMinutes
         };
-        var page = ordered.Take(max).ToList();
+        // Trips without the value go last, whichever way the rest is ordered.
+        var known = set.Trips.Where(t => value(t) != null);
+        var ordered = (descending ? known.OrderByDescending(t => value(t)) : known.OrderBy(t => value(t)))
+            .ThenBy(t => t.TripId)
+            .Concat(set.Trips.Where(t => value(t) == null))
+            .ToList();
+        var missing = set.Trips.Count - known.Count();
+        if (missing > 0 && by is not ("newest" or "oldest" or "longest" or "shortest" or "km"))
+        {
+            result.Notes = [.. result.Notes ?? [], $"{missing} of the {set.Trips.Count} trips have no {by} (no times, or no timetable times) and come last."];
+        }
+        var page = ordered.Skip(skip).Take(max).ToList();
 
         var operators = page.Count == 0 ? null : await trips.RouteOperatorsAsync(userId, cancellationToken);
         var operatorNames = page.Count == 0 ? null : await trips.OperatorNamesAsync(cancellationToken);
+        var regions = await lookups.RegionsAsync(cancellationToken);
+        var routeRegions = page.Count == 0 ? null : await trips.RouteRegionsAsync(userId, cancellationToken);
+        var allProperties = showProperties is { Length: > 0 } && showProperties.Any(k => k.Trim() == "*");
+        var properties = showProperties is { Length: > 0 } && page.Count > 0
+            ? await trips.PropertyValuesAsync(userId, allProperties ? null : showProperties.Select(k => k.Trim()).ToList(), cancellationToken)
+            : null;
 
         result.Trips = page.Select(t => new TripItem
         {
@@ -229,22 +309,31 @@ public class TripTools(TripQueryService trips, McpLookups lookups)
             Operators = OperatorsOf(t, operators!, operatorNames!),
             Km = McpLookups.Km(t.DistanceKm),
             Hours = t.DurationHours is { } hours ? Math.Round(hours, 2) : null,
+            SpeedKmh = SpeedOf(t) is { } speed ? Math.Round(speed, 1) : null,
             DepartureDelayMin = Round(t.DepartureDelayMinutes),
             ArrivalDelayMin = Round(t.ArrivalDelayMinutes),
+            Countries = routeRegions![t.RouteId].Where(regions.IsCountry).Select(id => McpLookups.Pick(dutch, regions.Find(id)!.Name, regions.Find(id)!.NameNL)).Order().ToList() is { Count: > 0 } countries ? countries : null,
+            Properties = properties == null ? null
+                : properties.TryGetValue(t.TripId, out var byKey) ? byKey.ToDictionary(pair => pair.Key, pair => string.Join(", ", pair.Value)) : [],
             Source = t.FromTraewelling ? "traewelling" : "manual",
+            Note = DateNote(t),
             Stations = set.StationMatches?.GetValueOrDefault(t.TripId)?
                 .OrderBy(m => StationEvidence.Rank(m.Evidence))
                 .Select(m => new TripStationItem { StationId = m.StationId, Station = m.StationName, Evidence = m.Evidence })
                 .ToList()
         }).ToList();
         result.Returned = page.Count;
-        if (set.Trips.Count > page.Count)
+        result.Offset = skip > 0 ? skip : null;
+        if (set.Trips.Count > skip + page.Count)
         {
-            result.Truncated = $"Showing {page.Count} of {set.Trips.Count} trips. Narrow the filter (dates, route_types, regions, ...) or use group_by for totals.";
+            result.Truncated = $"Showing {skip + 1}–{skip + page.Count} of {set.Trips.Count} trips. Pass offset {skip + page.Count} for the next page, narrow the filter, or use group_by for totals.";
         }
     }
 
-    private async Task GroupAsync(TripQueryResult result, TripSet set, string groupBy, string[]? metrics, string? sort, int max, int userId, bool dutch, CancellationToken cancellationToken)
+    /// <summary>Average speed of one trip; only where its duration is known.</summary>
+    private static double? SpeedOf(TripRow trip) => trip.DurationHours is > 0 ? trip.DistanceKm / trip.DurationHours : null;
+
+    private async Task GroupAsync(TripQueryResult result, TripSet set, string groupBy, string[]? metrics, string? sort, bool? direction, int skip, int max, int userId, bool dutch, CancellationToken cancellationToken)
     {
         var wanted = (metrics is { Length: > 0 } ? metrics : DefaultMetrics).Select(m => m.Trim().ToLowerInvariant()).Distinct().ToArray();
         var unknown = wanted.Except(Metrics).ToList();
@@ -264,6 +353,12 @@ public class TripTools(TripQueryService trips, McpLookups lookups)
             row.Key = g.Key;
             row.Id = g.Id;
             row.Detail = g.Detail;
+            // A group of one trip is that trip: say which, so it needs no second call.
+            if (g.Trips.Count == 1)
+            {
+                row.TripId = g.Trips[0].TripId;
+                row.Date = McpLookups.Day(g.Trips[0].Date);
+            }
             // Always known, and what "largest first" sorts on when the metric asked for is absent.
             row.SortCount = g.Trips.Count;
             row.SortKm = g.Trips.Sum(t => t.DistanceKm);
@@ -275,21 +370,33 @@ public class TripTools(TripQueryService trips, McpLookups lookups)
         {
             order = TripQueryService.HasNaturalOrder(groupBy) ? "key" : "count";
         }
-        IEnumerable<TripTotals> ordered = order switch
+        IEnumerable<TripTotals> ordered;
+        if (order == "key")
         {
-            "key" => TripQueryService.InKeyOrder(rows.Select(r => r.Group), groupBy).Select(g => rows.First(r => r.Group == g).Row),
-            "count" => rows.Select(r => r.Row).OrderByDescending(r => r.SortCount),
-            "km" => rows.Select(r => r.Row).OrderByDescending(r => r.SortKm),
-            "hours" => Require(rows.Select(r => r.Row), r => r.Hours, order),
-            "avg_speed_kmh" => Require(rows.Select(r => r.Row), r => r.AvgSpeedKmh, order),
-            "avg_departure_delay_min" => Require(rows.Select(r => r.Row), r => r.AvgDepartureDelayMin, order),
-            "avg_arrival_delay_min" => Require(rows.Select(r => r.Row), r => r.AvgArrivalDelayMin, order),
-            "distinct_routes" => Require(rows.Select(r => r.Row), r => r.DistinctRoutes, order),
-            _ => throw new McpException("With group_by, sort must be 'key' or one of the metrics.")
-        };
+            var inKeyOrder = TripQueryService.InKeyOrder(rows.Select(r => r.Group), groupBy).Select(g => rows.First(r => r.Group == g).Row);
+            ordered = direction == true ? inKeyOrder.Reverse() : inKeyOrder;
+        }
+        else
+        {
+            Func<TripTotals, double?> metric = order switch
+            {
+                "count" => r => r.SortCount,
+                "km" => r => r.SortKm,
+                "hours" => r => r.Hours,
+                "avg_speed_kmh" => r => r.AvgSpeedKmh,
+                "avg_departure_delay_min" => r => r.AvgDepartureDelayMin,
+                "avg_arrival_delay_min" => r => r.AvgArrivalDelayMin,
+                "max_arrival_delay_min" => r => r.MaxArrivalDelayMin,
+                "late_arrival_min_total" => r => r.LateArrivalMinTotal,
+                "distinct_routes" => r => r.DistinctRoutes,
+                _ => throw new McpException("With group_by, sort must be 'key' or one of the metrics: " + string.Join(", ", Metrics) + ".")
+            };
+            ordered = Require(rows.Select(r => r.Row).ToList(), metric, order, wanted.Union(["count", "km"]).ToArray(), direction ?? true);
+        }
 
-        var page = ordered.Take(max).ToList();
+        var page = ordered.Skip(skip).Take(max).ToList();
         result.GroupBy = groupBy;
+        result.Offset = skip > 0 ? skip : null;
         result.Groups = page;
         result.Returned = page.Count;
         result.GroupsOverlap = grouping.Overlap;
@@ -297,20 +404,32 @@ public class TripTools(TripQueryService trips, McpLookups lookups)
         {
             result.OverlapNote = grouping.OverlapNote + " The groups therefore add up to more than 'total', which counts each trip once.";
         }
-        if (rows.Count > page.Count)
+        if (rows.Count > skip + page.Count)
         {
-            result.Truncated = $"Showing {page.Count} of {rows.Count} groups; raise limit (max {McpLookups.MaxRows}) or narrow the filter.";
+            result.Truncated = $"Showing {skip + 1}–{skip + page.Count} of {rows.Count} groups. Pass offset {skip + page.Count} for the next page, raise limit (max {McpLookups.MaxRows}) or narrow the filter.";
         }
     }
 
-    private static IEnumerable<TripTotals> Require(IEnumerable<TripTotals> rows, Func<TripTotals, double?> metric, string name)
+    private static IEnumerable<TripTotals> Require(List<TripTotals> list, Func<TripTotals, double?> metric, string name, string[] wanted, bool descending)
     {
-        var list = rows.ToList();
-        if (list.Count > 0 && list.All(r => metric(r) == null))
+        if (!wanted.Contains(name))
         {
             throw new McpException($"To sort by {name}, include it in metrics.");
         }
-        return list.OrderByDescending(r => metric(r) ?? double.MinValue);
+        if (list.Count > 0 && list.All(r => metric(r) == null))
+        {
+            throw new McpException(name switch
+            {
+                "avg_speed_kmh" or "hours" => $"None of the matching trips has a known duration, so there is no {name} to sort by. Only trips with start and end times have one.",
+                "avg_departure_delay_min" or "avg_arrival_delay_min" or "max_arrival_delay_min" or "late_arrival_min_total"
+                    => $"None of the matching trips has both an actual and a timetable time, so there is no {name} to sort by.",
+                _ => $"No group has a value for {name}."
+            });
+        }
+        // Groups without the value go last either way.
+        var known = list.Where(r => metric(r) != null);
+        return (descending ? known.OrderByDescending(metric) : known.OrderBy(metric))
+            .Concat(list.Where(r => metric(r) == null));
     }
 
     private static TripTotals Totals(IReadOnlyCollection<TripRow> trips, string[] metrics)
@@ -327,7 +446,8 @@ public class TripTools(TripQueryService trips, McpLookups lookups)
                     totals.Km = McpLookups.Km(trips.Sum(t => t.DistanceKm));
                     break;
                 case "hours":
-                    totals.Hours = Math.Round(trips.Sum(t => t.DurationHours ?? 0), 1);
+                    // Two decimals, as for a single trip: a 6-minute ride must not read as 0.1 h.
+                    totals.Hours = Math.Round(trips.Sum(t => t.DurationHours ?? 0), 2);
                     var untimed = trips.Count(t => t.DurationHours is null or <= 0);
                     totals.TripsWithoutDuration = untimed > 0 ? untimed : null;
                     break;
@@ -345,6 +465,16 @@ public class TripTools(TripQueryService trips, McpLookups lookups)
                     var arrivals = trips.Where(t => t.ArrivalDelayMinutes.HasValue).Select(t => t.ArrivalDelayMinutes!.Value).ToList();
                     totals.AvgArrivalDelayMin = arrivals.Count > 0 ? Math.Round(arrivals.Average(), 1) : null;
                     totals.ArrivalDelayTrips = arrivals.Count;
+                    break;
+                case "max_arrival_delay_min":
+                    var delays = trips.Where(t => t.ArrivalDelayMinutes.HasValue).Select(t => t.ArrivalDelayMinutes!.Value).ToList();
+                    totals.MaxArrivalDelayMin = delays.Count > 0 ? Math.Round(delays.Max(), 1) : null;
+                    totals.ArrivalDelayTrips = delays.Count;
+                    break;
+                case "late_arrival_min_total":
+                    var late = trips.Where(t => t.ArrivalDelayMinutes.HasValue).Select(t => Math.Max(0, t.ArrivalDelayMinutes!.Value)).ToList();
+                    totals.LateArrivalMinTotal = late.Count > 0 ? Math.Round(late.Sum(), 0) : null;
+                    totals.ArrivalDelayTrips = late.Count;
                     break;
                 case "distinct_routes":
                     totals.DistinctRoutes = trips.Select(t => t.RouteId).Distinct().Count();
@@ -382,6 +512,8 @@ public sealed class TripQueryResult
     public List<TripTotals>? Groups { get; set; }
     public List<TripItem>? Trips { get; set; }
     public int Returned { get; set; }
+    /// <summary>Where this page starts, when it is not the first.</summary>
+    public int? Offset { get; set; }
     public string? Truncated { get; set; }
     public List<string>? Notes { get; set; }
 }
@@ -402,7 +534,12 @@ public sealed class TripTotals
     public int? DepartureDelayTrips { get; set; }
     public double? AvgArrivalDelayMin { get; set; }
     public int? ArrivalDelayTrips { get; set; }
+    public double? MaxArrivalDelayMin { get; set; }
+    public double? LateArrivalMinTotal { get; set; }
     public int? DistinctRoutes { get; set; }
+    /// <summary>For a group of exactly one trip: that trip.</summary>
+    public int? TripId { get; set; }
+    public string? Date { get; set; }
 
     [System.Text.Json.Serialization.JsonIgnore]
     public int SortCount { get; set; }
@@ -421,9 +558,16 @@ public sealed class TripItem
     public List<string>? Operators { get; set; }
     public double Km { get; set; }
     public double? Hours { get; set; }
+    public double? SpeedKmh { get; set; }
     public double? DepartureDelayMin { get; set; }
     public double? ArrivalDelayMin { get; set; }
+    /// <summary>The countries the trip's route lies in.</summary>
+    public List<string>? Countries { get; set; }
+    /// <summary>Asked-for trip properties: key → value(s). Empty when the trip has none of them.</summary>
+    public Dictionary<string, string>? Properties { get; set; }
     public string Source { get; set; } = "";
+    /// <summary>Something odd about this trip's data, worth telling the user.</summary>
+    public string? Note { get; set; }
     /// <summary>When stations were filtered on: which of them this trip reaches, and how that is known.</summary>
     public List<TripStationItem>? Stations { get; set; }
 }
@@ -468,6 +612,7 @@ public sealed class JourneyLeg
     public double? Hours { get; set; }
     public double? DepartureDelayMin { get; set; }
     public double? ArrivalDelayMin { get; set; }
+    public string? Note { get; set; }
 }
 
 public sealed class TripStationItem

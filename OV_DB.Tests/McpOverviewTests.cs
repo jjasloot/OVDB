@@ -103,7 +103,8 @@ public class McpOverviewTests
 
         Assert.Equal(["Zutphen", "Dieren"], result.Matches.Select(m => m.Name));
         Assert.True(result.Matches[0].DistanceKm < 0.5);
-        Assert.Contains("Showing 2 of", result.Hint);
+        Assert.Contains("Showing 1–2 of", result.Hint);
+        Assert.Contains("Pass offset 2 for the next page.", result.Hint);
     }
 
     [Fact]

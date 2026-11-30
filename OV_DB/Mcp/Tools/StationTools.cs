@@ -27,9 +27,12 @@ public class StationTools(OVDBDatabaseContext dbContext, StationFacts facts, Mcp
         "Has the user been to these stations, and how is that known? Give station_ids (up to 50, from resolve) or one region_id. " +
         "Per station: 'visit' is the user's own record (level got_on_off or stopped, with first dates) — that is the answer to " +
         "\"have I been here\". 'trips_by_evidence' counts the user's trips that reach the station, by how that is known: " +
+        "confirmed_got_on_off / confirmed_stopped mean the user's own visit record names that trip as the first one; " +
         "route_endpoint means a trip started or ended there; passed_nearby only means the line runs within 300 m, and OVDB " +
-        "cannot tell whether that train stopped — never report passed_nearby as a visit. With one station id the trips are " +
-        "listed too. With region_id: the region's stations split into visited (by level) and not visited.")]
+        "cannot tell whether that train stopped — never report passed_nearby as a visit. A visit level 'visited_undated' means " +
+        "the user marked the station but no date or level is known yet. With one station id the trips are listed too. With " +
+        "region_id: the region's stations split into visited (by level) and not visited, plus the same counts for each of its " +
+        "sub-regions (a country's provinces, cantons or states) — one call for \"how far am I in every canton\".")]
     public async Task<StationHistoryResult> StationHistory(
         ClaimsPrincipal? user,
         [Description("Station ids from resolve (kind 'station'), at most 50. One call for a handful of stations beats one call each.")] int[]? station_ids = null,
@@ -126,8 +129,39 @@ public class StationTools(OVDBDatabaseContext dbContext, StationFacts facts, Mcp
             notes.Add($"Lists are cut at {limit} stations each (alphabetical); the counts are complete. Raise limit (max {McpLookups.MaxRows}) or ask about a smaller region.");
         }
 
+        // The same counts one level down, so "every canton" is one call rather than one per canton.
+        var children = regions.All.Where(r => r.ParentId == regionId).Select(r => r.Id).ToList();
+        List<SubregionSummary>? subregions = null;
+        if (children.Count > 0)
+        {
+            var membership = await dbContext.Stations.AsNoTracking()
+                .Where(st => st.Regions.Any(r => r.Id == regionId) && !st.Hidden && !st.Special)
+                .SelectMany(st => st.Regions.Where(r => children.Contains(r.Id)), (st, r) => new { StationId = st.Id, RegionId = r.Id })
+                .ToListAsync(cancellationToken);
+            subregions = membership
+                .GroupBy(m => m.RegionId)
+                .Select(g =>
+                {
+                    var ids = g.Select(m => m.StationId).Distinct().ToList();
+                    var visitedHere = ids.Where(visits.ContainsKey).ToList();
+                    return new SubregionSummary
+                    {
+                        Id = g.Key,
+                        Name = McpLookups.Pick(dutch, regions.Find(g.Key)!.Name, regions.Find(g.Key)!.NameNL),
+                        Stations = ids.Count,
+                        Visited = visitedHere.Count,
+                        GotOnOff = visitedHere.Count(id => visits[id].FirstEntryExitDate.HasValue),
+                        Percent = ids.Count == 0 ? 0 : Math.Round(100.0 * visitedHere.Count / ids.Count, 1)
+                    };
+                })
+                .OrderByDescending(r => r.Percent)
+                .ThenBy(r => r.Name, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+        }
+
         return new StationHistoryResult
         {
+            Subregions = subregions,
             Region = new RegionSummary
             {
                 Id = regionId,
@@ -154,6 +188,8 @@ public sealed class StationHistoryResult
     /// <summary>What the evidence levels mean.</summary>
     public string? Evidence { get; set; }
     public RegionSummary? Region { get; set; }
+    /// <summary>For a region with sub-regions: the same counts for each, best covered first.</summary>
+    public List<SubregionSummary>? Subregions { get; set; }
     public List<RegionStationItem>? Visited { get; set; }
     public List<RegionStationItem>? NotVisited { get; set; }
     public List<string>? Notes { get; set; }
@@ -208,6 +244,17 @@ public sealed class RegionSummary
     public int StoppedOnly { get; set; }
     public int? Undated { get; set; }
     public int NotVisited { get; set; }
+}
+
+public sealed class SubregionSummary
+{
+    public int Id { get; set; }
+    public string Name { get; set; } = "";
+    public int Stations { get; set; }
+    public int Visited { get; set; }
+    public int GotOnOff { get; set; }
+    /// <summary>Visited as a share of the stations, in percent.</summary>
+    public double Percent { get; set; }
 }
 
 public sealed class RegionStationItem

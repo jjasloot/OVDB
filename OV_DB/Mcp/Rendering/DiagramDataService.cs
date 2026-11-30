@@ -2,6 +2,7 @@
 using Microsoft.EntityFrameworkCore;
 using ModelContextProtocol;
 using NetTopologySuite.Geometries;
+using NetTopologySuite.Geometries.Prepared;
 using NetTopologySuite.Index.Strtree;
 using NetTopologySuite.Simplify;
 using OV_DB.Services;
@@ -42,7 +43,15 @@ public class DiagramDataService(OVDBDatabaseContext dbContext, TripQueryService 
 
     private const string FallbackColour = "#607D8B";
 
-    private sealed record RouteLine(int RouteId, LineString Line, string Colour, int? TypeId, string? TypeName, string? TypeNameNL);
+    /// <summary>A dot is the user's record of a station over all their travel, not a statement about the trips drawn.</summary>
+    public const string StationRecordNote =
+        "A station's dot shows the user's own record of it over all their travel (got on/off there, or only stopped), not what happened on the trips drawn.";
+
+    private sealed record RouteLine(int RouteId, LineString Line, string Colour, int? TypeId, string? TypeName, string? TypeNameNL,
+        bool IsTrain = true, string? From = null, string? To = null);
+
+    /// <summary>Most stations a region's diagram draws: beyond this the dots are a grey smear.</summary>
+    public const int MaxRegionStations = 3000;
 
     // ---- trips -----------------------------------------------------------------------------------
 
@@ -64,8 +73,23 @@ public class DiagramDataService(OVDBDatabaseContext dbContext, TripQueryService 
         {
             throw new McpException("The matching routes have no geometry, so there is nothing to draw.");
         }
+        var drawnRoutes = lines.Count;
+
+        var notes = new List<string>();
+        // Asked for a region: draw that region, not every trip that touched it in full.
+        if (filter?.Regions is { Length: > 0 } regionIds && await RegionShapeAsync(regionIds, cancellationToken) is { } area)
+        {
+            var whole = lines.Count;
+            lines = ClipTo(lines, area);
+            notes.Add($"Cut to the region(s) asked for: routes running on beyond it are drawn only inside ({whole} routes, {lines.Select(l => l.RouteId).Distinct().Count()} with a part inside).");
+            if (lines.Count == 0)
+            {
+                throw new McpException("None of these routes has a part inside the region, so there is nothing to draw.");
+            }
+        }
 
         var stations = await VisitedStationsNearAsync(userId, lines, cancellationToken);
+        stations.AddRange(RouteEndsOffRail(lines, stations));
         var legend = lines
             .GroupBy(l => (l.TypeId, l.Colour))
             .OrderByDescending(g => g.Count())
@@ -74,16 +98,16 @@ public class DiagramDataService(OVDBDatabaseContext dbContext, TripQueryService 
             .ToList();
         AddStationLegend(legend, stations);
 
-        var notes = new List<string>();
-        if (routeIds.Count > lines.Count)
+        if (routeIds.Count > drawnRoutes)
         {
-            notes.Add($"{routeIds.Count - lines.Count} route(s) have no geometry and are not drawn.");
+            notes.Add($"{routeIds.Count - drawnRoutes} route(s) have no geometry and are not drawn.");
         }
-        notes.Add("Only stations the user has visited are drawn; their names are the picture's landmarks.");
+        notes.Add("Only stations the user has visited are drawn, and the ends of walks, rides and other non-rail routes; their names are the picture's landmarks.");
+        notes.Add(StationRecordNote);
 
         return new DiagramSubject(
             new DiagramRequest(lines.Select(l => new DiagramLine(Points(l.Line), l.Colour)).ToList(), stations, legend),
-            lines.Count, set.Trips.Count, notes);
+            lines.Select(l => l.RouteId).Distinct().Count(), set.Trips.Count, notes);
     }
 
     // ---- journey ---------------------------------------------------------------------------------
@@ -131,13 +155,33 @@ public class DiagramDataService(OVDBDatabaseContext dbContext, TripQueryService 
         }
 
         var diagramLines = new List<DiagramLine>();
+        var drawnLegs = new List<LineString>();
+        var stretches = new Dictionary<(int, int), int>();
         JourneyNode? arrivedAt = null;
         for (var i = 0; i < legs.Count; i++)
         {
             var leg = legs[i];
             var line = lines[leg.RouteId];
             var (first, last) = (NodeAt(line.Line.Coordinates[0]), NodeAt(line.Line.Coordinates[^1]));
-            diagramLines.Add(new DiagramLine(Points(line.Line), line.Colour, Badge: (ordered.IndexOf(leg) + 1).ToString(CultureInfo.InvariantCulture)));
+            // A leg over track an earlier leg already used (there and back, say) is drawn beside it,
+            // alternately left and right, so neither hides the other or its number.
+            var repeats = drawnLegs.Count(earlier => SameTrack(line.Line, earlier));
+            var offset = repeats == 0 ? 0f : (repeats % 2 == 1 ? 1 : -1) * 5f * ((repeats + 1) / 2);
+            drawnLegs.Add(line.Line);
+            // Legs between the same two places share one number label: "3·8·9" on the stretch
+            // ridden three times says it, where three numbers on a short stretch have no room.
+            var stretch = (Math.Min(nodes.IndexOf(first), nodes.IndexOf(last)), Math.Max(nodes.IndexOf(first), nodes.IndexOf(last)));
+            string? number = (ordered.IndexOf(leg) + 1).ToString(CultureInfo.InvariantCulture);
+            if (stretches.TryGetValue(stretch, out var labelled))
+            {
+                diagramLines[labelled] = diagramLines[labelled] with { Badge = diagramLines[labelled].Badge + "·" + number };
+                number = null;
+            }
+            else
+            {
+                stretches[stretch] = diagramLines.Count;
+            }
+            diagramLines.Add(new DiagramLine(Points(line.Line), line.Colour, Badge: number, Offset: offset));
 
             // Boarded where the previous leg arrived, if this leg touches that place; otherwise
             // where the next leg does not start. With neither to go on, the direction stays unknown.
@@ -174,7 +218,11 @@ public class DiagramDataService(OVDBDatabaseContext dbContext, TripQueryService 
             .Select(g => new DiagramLegendEntry(g.First().TypeId == null ? "no type" : McpLookups.Pick(dutch, g.First().TypeName, g.First().TypeNameNL), g.Key.Colour))
             .ToList();
 
-        var notes = new List<string> { "Numbers on the lines are the legs in the order ridden; times at a station are arrival and departure, local." };
+        var notes = new List<string>
+        {
+            "Numbers on the lines are the legs in the order ridden; legs over the same stretch share one label (\"3·8·9\"). " +
+            "Times at a station are stays, arrival–departure, local; 'dep' and 'arr' mark the start and end of the day."
+        };
         if (legs.Count < ordered.Count)
         {
             notes.Add($"{ordered.Count - legs.Count} trip(s) on routes without geometry are not drawn.");
@@ -191,11 +239,32 @@ public class DiagramDataService(OVDBDatabaseContext dbContext, TripQueryService 
         public List<DateTime?> Departures { get; } = [];
 
         /// <summary>"09:38 / 09:51": arrivals and departures here in clock order; null when no time is known.</summary>
+        /// <summary>
+        /// The times at this station as stays: "11:51–12:51" is arrived and left again; a lone
+        /// departure (the start of the day) or arrival (the end) says which it is.
+        /// </summary>
         public string? Times()
         {
-            var times = Arrivals.Concat(Departures).Where(t => t.HasValue).Select(t => t!.Value).OrderBy(t => t)
-                .Select(t => t.ToString("HH:mm", CultureInfo.InvariantCulture)).Distinct().ToList();
-            return times.Count == 0 ? null : string.Join(" / ", times);
+            var events = Arrivals.Where(t => t.HasValue).Select(t => (At: t!.Value, Arrival: true))
+                .Concat(Departures.Where(t => t.HasValue).Select(t => (At: t!.Value, Arrival: false)))
+                .OrderBy(e => e.At)
+                .ThenBy(e => e.Arrival ? 0 : 1)
+                .ToList();
+            static string Clock(DateTime t) => t.ToString("HH:mm", CultureInfo.InvariantCulture);
+            var parts = new List<string>();
+            for (var i = 0; i < events.Count; i++)
+            {
+                if (events[i].Arrival && i + 1 < events.Count && !events[i + 1].Arrival)
+                {
+                    parts.Add($"{Clock(events[i].At)}–{Clock(events[i + 1].At)}");
+                    i++;
+                }
+                else
+                {
+                    parts.Add((events[i].Arrival ? "arr " : "dep ") + Clock(events[i].At));
+                }
+            }
+            return parts.Count == 0 ? null : string.Join(" · ", parts);
         }
     }
 
@@ -223,12 +292,20 @@ public class DiagramDataService(OVDBDatabaseContext dbContext, TripQueryService 
 
     // ---- stations --------------------------------------------------------------------------------
 
-    public async Task<DiagramSubject> ForStationsAsync(int userId, int[]? stationIds, CancellationToken cancellationToken)
+    public async Task<DiagramSubject> ForStationsAsync(int userId, int[]? stationIds, CancellationToken cancellationToken, int? regionId = null)
     {
         var ids = (stationIds ?? []).Distinct().ToList();
+        if (regionId is { } region)
+        {
+            if (ids.Count > 0)
+            {
+                throw new McpException("Give station_ids or region_id for a stations diagram, not both.");
+            }
+            return await ForRegionStationsAsync(userId, region, cancellationToken);
+        }
         if (ids.Count == 0)
         {
-            throw new McpException("A stations diagram needs station_ids (from resolve, kind 'station').");
+            throw new McpException("A stations diagram needs station_ids (from resolve, kind 'station'), or a region_id for all of a region's stations.");
         }
         if (ids.Count > MaxStations)
         {
@@ -289,7 +366,66 @@ public class DiagramDataService(OVDBDatabaseContext dbContext, TripQueryService 
             notes.Add($"Not stations, and not drawn: {string.Join(", ", unknown)}.");
         }
         notes.Add("A filled or ringed dot is the user's own visit record; a line passing a station is not a visit.");
+        notes.Add("The grey lines are the user's own routes through these stations, cut to the area; other railway lines are not drawn.");
         return new DiagramSubject(new DiagramRequest(lines, stations, legend), drawnRoutes, 0, notes);
+    }
+
+    /// <summary>All of a region's stations, by the user's record, over their own routes in that region.</summary>
+    private async Task<DiagramSubject> ForRegionStationsAsync(int userId, int regionId, CancellationToken cancellationToken)
+    {
+        var found = await dbContext.Stations.AsNoTracking()
+            .Where(st => st.Regions.Any(r => r.Id == regionId) && !st.Hidden && !st.Special)
+            .Select(st => new { st.Id, st.Name, st.Lattitude, st.Longitude })
+            .ToListAsync(cancellationToken);
+        if (found.Count == 0)
+        {
+            throw new McpException($"Region {regionId} has no stations (or is not a region). Use resolve with kind 'region' to find the id.");
+        }
+        if (found.Count > MaxRegionStations)
+        {
+            throw new McpException($"Region {regionId} has {found.Count} stations, more than a diagram can show ({MaxRegionStations}). Draw one of its provinces or states instead (resolve, kind 'region').");
+        }
+        var visits = await dbContext.StationVisits.AsNoTracking()
+            .Where(v => v.UserId == userId && v.Station.Regions.Any(r => r.Id == regionId))
+            .Select(v => new { v.StationId, v.FirstEntryExitDate })
+            .ToDictionaryAsync(v => v.StationId, cancellationToken);
+
+        // Too many to name them all: where the user got on or off first, the rest as room allows.
+        var stations = found.Select(st =>
+        {
+            var style = !visits.TryGetValue(st.Id, out var visit) ? DiagramStationStyle.NotVisited
+                : visit.FirstEntryExitDate.HasValue ? DiagramStationStyle.GotOnOff
+                : DiagramStationStyle.Stopped;
+            var rank = style switch { DiagramStationStyle.GotOnOff => 0, DiagramStationStyle.Stopped => 1, _ => 2 };
+            return new DiagramStation(st.Name, st.Lattitude, st.Longitude, style, rank * 10000, MustLabel: found.Count <= 40);
+        }).ToList();
+
+        // The user's routes in this region, cut to it.
+        var routeIds = await dbContext.Routes.AsNoTracking()
+            .Where(r => r.RouteMaps.Any(rm => rm.Map.UserId == userId) && r.Regions.Any(g => g.Id == regionId))
+            .Select(r => r.RouteId)
+            .Take(MaxRoutes)
+            .ToListAsync(cancellationToken);
+        var routes = await LoadLinesAsync(routeIds, cancellationToken);
+        if (await RegionShapeAsync([regionId], cancellationToken) is { } area)
+        {
+            routes = ClipTo(routes, area);
+        }
+        var lines = routes.Select(r => new DiagramLine(Points(r.Line), FallbackColour)).ToList();
+
+        var legend = new List<DiagramLegendEntry>();
+        AddStationLegend(legend, stations);
+        if (lines.Count > 0)
+        {
+            legend.Add(new DiagramLegendEntry("the user's routes", FallbackColour));
+        }
+        var notes = new List<string>
+        {
+            $"{found.Count} stations: {visits.Count} with a visit record ({visits.Values.Count(v => v.FirstEntryExitDate.HasValue)} got on or off), {found.Count - visits.Count} without.",
+            "Not every station can be named at this scale: where the user got on or off comes first. station_history with this region_id lists them all.",
+            "The grey lines are the user's own routes in the region; other railway lines are not drawn."
+        };
+        return new DiagramSubject(new DiagramRequest(lines, stations, legend), routes.Select(r => r.RouteId).Distinct().Count(), 0, notes);
     }
 
     // ---- a planned line ---------------------------------------------------------------------------
@@ -348,7 +484,7 @@ public class DiagramDataService(OVDBDatabaseContext dbContext, TripQueryService 
             var end = i == 0 || i == section.Count - 1;
             if (matched[i] is not { } station)
             {
-                stations.Add(new DiagramStation(OsmLineReader.StopName(stop), stop.Lat, stop.Lon, DiagramStationStyle.Plain, end ? 0 : 4000 + i, MustLabel: end));
+                stations.Add(new DiagramStation(OsmLineReader.StopName(stop), stop.Lat, stop.Lon, DiagramStationStyle.Plain, end ? 0 : 4000 + i, MustLabel: end || section.Count <= NameEveryStopUpTo));
                 continue;
             }
             if (!drawn.Add(station.StationId))
@@ -366,7 +502,7 @@ public class DiagramDataService(OVDBDatabaseContext dbContext, TripQueryService 
                 DiagramStationStyle.GotOnOff => 2000,
                 _ => 3000
             };
-            stations.Add(new DiagramStation(station.StationName, stop.Lat, stop.Lon, style, end ? 0 : rank + i, MustLabel: end));
+            stations.Add(new DiagramStation(station.StationName, stop.Lat, stop.Lon, style, end ? 0 : rank + i, MustLabel: end || section.Count <= NameEveryStopUpTo));
         }
 
         var notes = new List<string>();
@@ -385,7 +521,10 @@ public class DiagramDataService(OVDBDatabaseContext dbContext, TripQueryService 
         }
 
         var view = ViewAround(track.Select(p => new Coordinate(p.Lon, p.Lat)));
-        var lines = new List<DiagramLine>();
+        // The planned line first, the user's own routes over it: where they already rode it shows
+        // solid, what would be new stays dashed.
+        var colour = Colour(relation.Tags.GetValueOrDefault("colour")) ?? PlannedColour;
+        var lines = new List<DiagramLine> { new(track, colour, Dashed: true) };
         var drawnRoutes = 0;
         foreach (var route in await LoadLinesAsync(routeIds.Take(MaxRoutes).ToList(), cancellationToken))
         {
@@ -393,9 +532,6 @@ public class DiagramDataService(OVDBDatabaseContext dbContext, TripQueryService 
             lines.AddRange(Clip(route.Line, view).Select(piece => new DiagramLine(Points(piece), FallbackColour)));
             drawnRoutes += lines.Count > before ? 1 : 0;
         }
-        // Last, so it lies on top of the user's own routes.
-        var colour = Colour(relation.Tags.GetValueOrDefault("colour")) ?? PlannedColour;
-        lines.Add(new DiagramLine(track, colour, Dashed: true));
 
         var name = relation.Tags.GetValueOrDefault("ref") ?? relation.Tags.GetValueOrDefault("name");
         var legend = new List<DiagramLegendEntry>
@@ -412,6 +548,7 @@ public class DiagramDataService(OVDBDatabaseContext dbContext, TripQueryService 
         {
             notes.Add("The user's own routes are missing from this picture: OVDB is rebuilding its station index (it does after a restart or a new route). render_map with subject 'line' draws them in a minute.");
         }
+        notes.Add("Where a grey route of the user's covers the dashed line, they have a route along it; what stays dashed would be new track for them.");
         notes.Add("Dashed is the line as mapped in OpenStreetMap, not a ride. A station drawn as 'a route of theirs reaches it' has no visit record: whether a train stopped there is not known.");
         notes.Add("Line and stops: OpenStreetMap (© OpenStreetMap contributors, ODbL).");
         return new DiagramSubject(new DiagramRequest(lines, stations, legend), drawnRoutes, 0, notes);
@@ -442,7 +579,10 @@ public class DiagramDataService(OVDBDatabaseContext dbContext, TripQueryService 
                 r.RouteTypeId,
                 TypeColour = r.RouteType!.Colour,
                 TypeName = r.RouteType.Name,
-                TypeNameNL = r.RouteType.NameNL
+                TypeNameNL = r.RouteType.NameNL,
+                IsTrain = (bool?)r.RouteType.IsTrain,
+                r.From,
+                r.To
             })
             .AsAsyncEnumerable();
 
@@ -455,8 +595,9 @@ public class DiagramDataService(OVDBDatabaseContext dbContext, TripQueryService 
             }
             var simplified = DouglasPeuckerSimplifier.Simplify(row.LineString, LoadTolerance) as LineString;
             var line = simplified is { NumPoints: >= 2 } ? simplified : row.LineString;
-            lines.Add(new RouteLine(row.RouteId, line, Colour(row.OverrideColour) ?? Colour(row.TypeColour) ?? FallbackColour,
-                row.RouteTypeId, row.TypeName, row.TypeNameNL));
+            // By type, as the legend says: a route's own colour (an operator's livery, say) only where it has no type.
+            lines.Add(new RouteLine(row.RouteId, line, Colour(row.TypeColour) ?? Colour(row.OverrideColour) ?? FallbackColour,
+                row.RouteTypeId, row.TypeName, row.TypeNameNL, row.IsTrain ?? true, row.From, row.To));
         }
         return lines;
     }
@@ -519,11 +660,11 @@ public class DiagramDataService(OVDBDatabaseContext dbContext, TripQueryService 
     {
         if (stations.Any(s => s.Style == DiagramStationStyle.GotOnOff))
         {
-            legend.Add(new DiagramLegendEntry("got on or off", Station: DiagramStationStyle.GotOnOff));
+            legend.Add(new DiagramLegendEntry("got on or off here (ever)", Station: DiagramStationStyle.GotOnOff));
         }
         if (stations.Any(s => s.Style == DiagramStationStyle.Stopped))
         {
-            legend.Add(new DiagramLegendEntry("visited, did not get on or off", Station: DiagramStationStyle.Stopped));
+            legend.Add(new DiagramLegendEntry("stopped here, never got on or off", Station: DiagramStationStyle.Stopped));
         }
         if (stations.Any(s => s.Style == DiagramStationStyle.Passed))
         {
@@ -535,8 +676,100 @@ public class DiagramDataService(OVDBDatabaseContext dbContext, TripQueryService 
         }
         if (stations.Any(s => s.Style == DiagramStationStyle.Plain))
         {
-            legend.Add(new DiagramLegendEntry("stop, not an OVDB station", Station: DiagramStationStyle.Plain));
+            legend.Add(new DiagramLegendEntry("stop or route end, not a railway station", Station: DiagramStationStyle.Plain));
         }
+    }
+
+    /// <summary>Up to this many stops, a line's diagram names every one.</summary>
+    private const int NameEveryStopUpTo = 30;
+
+    /// <summary>
+    /// The named ends of walks, rides and other routes that are no train: their start and finish are
+    /// rarely railway stations, so without this a walking map has no names at all.
+    /// </summary>
+    private static IEnumerable<DiagramStation> RouteEndsOffRail(List<RouteLine> lines, List<DiagramStation> stations)
+    {
+        var placed = stations.Select(st => new Coordinate(st.Lon, st.Lat)).ToList();
+        var added = new List<(string Name, Coordinate At)>();
+        foreach (var route in lines.Where(l => !l.IsTrain))
+        {
+            foreach (var (name, at) in new[] { (route.From, route.Line.Coordinates[0]), (route.To, route.Line.Coordinates[^1]) })
+            {
+                if (string.IsNullOrWhiteSpace(name)
+                    || placed.Any(c => Metres(c, at) <= NearLineMetres)
+                    || added.Any(a => Metres(a.At, at) <= SameNodeMetres && string.Equals(a.Name, name.Trim(), StringComparison.OrdinalIgnoreCase)))
+                {
+                    continue;
+                }
+                added.Add((name.Trim(), at));
+                yield return new DiagramStation(name.Trim(), at.Y, at.X, DiagramStationStyle.Plain, 5000 + added.Count);
+            }
+        }
+    }
+
+    /// <summary>Whether two legs run on the same track for most of the first one's length.</summary>
+    private static bool SameTrack(LineString line, LineString earlier)
+    {
+        if (!line.EnvelopeInternal.Intersects(earlier.EnvelopeInternal))
+        {
+            return false;
+        }
+        var coordinates = line.Coordinates;
+        var step = Math.Max(1, coordinates.Length / 20);
+        int near = 0, sampled = 0;
+        for (var i = 0; i < coordinates.Length; i += step)
+        {
+            sampled++;
+            near += MetresToLine(coordinates[i], earlier) <= 150 ? 1 : 0;
+        }
+        return sampled > 0 && near * 2 > sampled;
+    }
+
+    /// <summary>The regions' outlines as one shape, simplified to about 200 m: plenty to cut lines with, and quick.</summary>
+    private async Task<IPreparedGeometry?> RegionShapeAsync(IReadOnlyCollection<int> regionIds, CancellationToken cancellationToken)
+    {
+        var ids = regionIds.Distinct().ToList();
+        var shapes = await dbContext.Regions.AsNoTracking()
+            .Where(r => ids.Contains(r.Id))
+            .Select(r => r.Geometry)
+            .ToListAsync(cancellationToken);
+        var simplified = shapes
+            .Where(g => g != null && !g.IsEmpty)
+            .Select(g => TopologyPreservingSimplifier.Simplify(g, 200.0 / MetresPerDegree))
+            .ToList();
+        if (simplified.Count == 0)
+        {
+            return null;
+        }
+        var union = simplified.Count == 1 ? simplified[0] : NetTopologySuite.Operation.Union.UnaryUnionOp.Union(simplified);
+        return PreparedGeometryFactory.Prepare(union);
+    }
+
+    /// <summary>Each route cut to the area: whole when inside, in pieces when it crosses the edge, gone when outside.</summary>
+    private static List<RouteLine> ClipTo(List<RouteLine> lines, IPreparedGeometry area)
+    {
+        var clipped = new List<RouteLine>();
+        foreach (var route in lines)
+        {
+            if (!area.Intersects(route.Line))
+            {
+                continue;
+            }
+            if (area.ContainsProperly(route.Line))
+            {
+                clipped.Add(route);
+                continue;
+            }
+            var inside = area.Geometry.Intersection(route.Line);
+            for (var i = 0; i < inside.NumGeometries; i++)
+            {
+                if (inside.GetGeometryN(i) is LineString { NumPoints: >= 2 } piece)
+                {
+                    clipped.Add(route with { Line = piece });
+                }
+            }
+        }
+        return clipped;
     }
 
     private static List<DiagramPoint> Points(LineString line) =>
