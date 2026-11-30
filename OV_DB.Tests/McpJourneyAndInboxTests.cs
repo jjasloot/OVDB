@@ -314,6 +314,27 @@ public class McpTraewellingInboxTests
     }
 
     [Fact]
+    public async Task CheckInsOfSeveralDaysAreAskedForWithFromAndTo()
+    {
+        var (tools, context) = await SetUpAsync();
+        // The check-in departs 10:12 local on the day of its row; rows on 30 Jul, 1 Aug and 3 Aug.
+        string Payload(string day) => CheckInJson.Replace("2026-08-01", day);
+        context.TrawellingInboxStatuses.AddRange(
+            Row(Me, 1, TrawellingInboxState.Pending, Payload("2026-07-30"), "2026-07-30T08:12:00"),
+            Row(Me, 2, TrawellingInboxState.Pending, Payload("2026-08-01"), "2026-08-01T08:12:00"),
+            Row(Me, 3, TrawellingInboxState.Pending, Payload("2026-08-03"), "2026-08-03T08:12:00"));
+        await context.SaveChangesAsync();
+
+        var week = await tools.TraewellingInbox(As(Me), "unimported", from: "2026-07-31", to: "2026-08-03");
+        var since = await tools.TraewellingInbox(As(Me), "unimported", from: "2026-08-01");
+        var both = await Assert.ThrowsAsync<ModelContextProtocol.McpException>(() => tools.TraewellingInbox(As(Me), "unimported", date: "2026-08-01", from: "2026-07-31"));
+
+        Assert.Equal(["2026-08-03", "2026-08-01"], week.Unimported.Select(c => c.Date));
+        Assert.Equal(2, since.Total);
+        Assert.Contains("not both", both.Message);
+    }
+
+    [Fact]
     public async Task TheNewestCheckInsComeFirst_AndTheTotalSurvivesTheLimit()
     {
         var (tools, context) = await SetUpAsync();

@@ -89,7 +89,7 @@ namespace OV_DB.Services
     /// <summary>A route relation found by a search: tags only.</summary>
     public sealed record OsmLineSummary(
         long Id, string Name, string Ref, string From, string To, string Operator, string Network,
-        string Colour, string Route, string Fixme, double? Lat, double? Lon, string Service = null);
+        string Colour, string Route, string Fixme, double? Lat, double? Lon, string Service = null, int? StopCount = null);
 
     public interface IOsmLineService
     {
@@ -194,7 +194,8 @@ namespace OV_DB.Services
                         l.Tags.GetValueOrDefault("fixme"),
                         l.Center?.Lat,
                         l.Center?.Lon,
-                        l.Tags.GetValueOrDefault("service")))
+                        l.Tags.GetValueOrDefault("service"),
+                        StopCount(l.Members)))
                     .ToList();
                 entry.SetSize(Math.Max(1, lines.Count));
                 return lines;
@@ -464,8 +465,24 @@ namespace OV_DB.Services
             {
                 query.Append($"relation{filters};");
             }
-            query.Append("out tags center;");
+            // The body too: the member list (ids, no geometry) says how many stops a line has.
+            query.Append("out body center;");
             return query.ToString();
+        }
+
+        /// <summary>
+        /// How many stops a relation lists: its stop positions, or its platforms where it maps no
+        /// stop positions (a stop usually has one of each). Null without members.
+        /// </summary>
+        public static int? StopCount(IReadOnlyCollection<Member> members)
+        {
+            if (members == null || members.Count == 0)
+            {
+                return null;
+            }
+            static bool Is(Member m, string role) => m.Role != null && m.Role.StartsWith(role, StringComparison.OrdinalIgnoreCase);
+            var stops = members.Count(m => Is(m, "stop"));
+            return stops > 0 ? stops : members.Count(m => Is(m, "platform"));
         }
 
         private static string QlString(string value) => value.Replace("\\", "\\\\").Replace("\"", "\\\"");

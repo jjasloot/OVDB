@@ -84,8 +84,6 @@ public sealed class DiagramRenderer(IFontLoader fontLoader) : IDiagramRenderer
     /// on a city's whole cluster, and those are places the user has been.
     /// </summary>
     private const int MaxCoveredStations = 2;
-    /// <summary>What a label spot nearer another station's dot than its own costs: more than a long stretch of crossings.</summary>
-    private const float AmbiguousPenalty = 60f;
     /// <summary>How far a label may move from its dot to get clear of the lines, with a leader drawn to it.</summary>
     private const float MaxLeaderReach = 60f;
 
@@ -486,10 +484,14 @@ public sealed class DiagramRenderer(IFontLoader fontLoader) : IDiagramRenderer
                     continue;
                 }
                 // A name nearer another stop's square than its own is read as that stop's: on a
-                // section of close stops it puts a name on the wrong one. Only where nothing else fits.
+                // section of close stops it put the end's name on the stop before it. Never beside the
+                // dot, then: a name that must be there goes further out, with a leader to its own dot.
                 var own = box.DistanceTo(node.X, node.Y);
-                var ambiguous = dots.Any(other => !ReferenceEquals(other, node) && box.DistanceTo(other.X, other.Y) < own);
-                var cost = crossings + penalty + (ambiguous ? AmbiguousPenalty : 0);
+                if (dots.Any(other => !ReferenceEquals(other, node) && box.DistanceTo(other.X, other.Y) < own))
+                {
+                    continue;
+                }
+                var cost = crossings + penalty;
                 if (cost < bestCost)
                 {
                     bestCost = cost;

@@ -145,6 +145,13 @@ public class ImportRouteChange(
         }
 
         var existing = await SimilarRoutesAsync(userId, line, routeTypeId, dutch, cancellationToken);
+        // A train line's ends by their OVDB names; the duplicate check then runs on both spellings.
+        var (osmFrom, osmTo) = (line.From, line.To);
+        UseStationNames(line, relation, await osmLines.MatchAsync(stops, cancellationToken, relation));
+        if (line.From != osmFrom || line.To != osmTo)
+        {
+            existing = existing.Union(await SimilarRoutesAsync(userId, line, routeTypeId, dutch, cancellationToken)).ToList();
+        }
         warnings.AddRange(existing);
         if (relation.Tags.TryGetValue("fixme", out var fixme) && !string.IsNullOrWhiteSpace(fixme))
         {
@@ -236,6 +243,31 @@ public class ImportRouteChange(
                    "Undo refuses once the route has been edited or has another trip on it."
         };
         return (request, preview);
+    }
+
+    /// <summary>
+    /// A train line's ends named as OVDB names the stations, where they are ones: OpenStreetMap's
+    /// stop names can lead with a city quarter ("Rotes Quartier, Bern"), and the route's from, to and
+    /// name are what the user and every later name match see. Tram, bus and metro lines keep the
+    /// importer's own naming ("Amsterdam, Weesperplein"), which the user's older routes share.
+    /// </summary>
+    public static void UseStationNames(OSMLineDTO line, OsmRelationData relation, IReadOnlyList<StationCandidate?> matched)
+    {
+        if (matched.Count < 2 || relation.Tags.GetValueOrDefault("route") is not ("train" or "railway" or "light_rail"))
+        {
+            return;
+        }
+        var from = matched[0]?.StationName ?? line.From;
+        var to = matched[^1]?.StationName ?? line.To;
+        if (from == line.From && to == line.To)
+        {
+            return;
+        }
+        if (!string.IsNullOrWhiteSpace(line.Ref) && line.Name != null && line.Name.StartsWith(line.Ref + ": ", StringComparison.Ordinal))
+        {
+            line.Name = $"{line.Ref}: {from} => {to}";
+        }
+        (line.From, line.To) = (from, to);
     }
 
     /// <summary>OVDB's operators with this name among their names (any case), with their region restrictions.</summary>
@@ -414,8 +446,9 @@ public class ImportRouteChange(
         // Read again rather than stored: a track is large, and within the minutes a change lives
         // the lookup is still remembered.
         var relation = await osmLines.RelationAsync(request.OsmRelationId, request.OsmDate, userId, cancellationToken);
-        _ = OsmLineReader.Section(relation, request.FromStop, request.ToStop);
+        var sectionStops = OsmLineReader.Section(relation, request.FromStop, request.ToStop);
         var line = osmLines.ReadSection(relation, request.FromStop, request.ToStop);
+        UseStationNames(line, relation, await osmLines.MatchAsync(sectionStops, cancellationToken, relation));
 
         Route route;
         try

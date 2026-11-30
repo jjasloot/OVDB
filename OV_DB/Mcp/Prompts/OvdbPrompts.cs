@@ -118,12 +118,13 @@ public class OvdbPrompts(TimeProvider timeProvider)
                 {findStation}
                 2. osm_find_lines with that station_id, route_type 'train' and limit 100. A line comes once per direction
                    and variant: keep one relation per line (ref).
-                3. First, for free: resolve with kind 'station', the station's lat and lng as near_lat and near_lng, and limit
-                   100 — the stations around it with my record. If none of them is 'no' (leave out those noted as a
+                3. First, for free: resolve with kind 'station', the station's lat and lng as near_lat and near_lng,
+                   radius_km 30 and limit 100 — the stations around it with my record. If none of them is 'no' (leave out those noted as a
                    special station: museum, island and event halts), no line here has a new station: say so at once, skip
                    to the 'only stopped' list below, and spend lookups only to say which lines call there.
                    Otherwise prefer stopping services: osm_find_lines gives a line's service ('commuter', 'regional') where
-                   OpenStreetMap has it, and S-Bahn, RS, RB, Sprinter, TER, Regio and stoptrein are such services (NS names
+                   OpenStreetMap has it and its number of stops (a stopping service has more than an express on the same
+                   ends; lines marked same_ends_as have the same ends and as many stops, so one lookup does for them), and S-Bahn, RS, RB, Sprinter, TER, Regio and stoptrein are such services (NS names
                    its lines by series only: the 4000s to 9000s are Sprinters). Before spending a lookup on a line, resolve
                    its far end (free): a line ending where I have got off before is less likely to have new stations. For
                    at most five lines, osm_line_stops: the stops where I have no visit at all, and which of them are OVDB
@@ -182,10 +183,16 @@ public class OvdbPrompts(TimeProvider timeProvider)
     [McpServerPrompt(Name = "triage_traewelling_inbox", Title = "Triage my Träwelling inbox")]
     [Description("Go through the check-ins waiting in OVDB and the trips whose check-in changed, and sort them out one by one.")]
     public static GetPromptResult TriageTraewellingInbox(
-        [Description("Only the check-ins of this day, YYYY-MM-DD. Default: the whole inbox.")] string? date = null)
+        [Description("Only the check-ins of this day, YYYY-MM-DD. Default: the whole inbox.")] string? date = null,
+        [Description("Instead of date: the first day of a range, YYYY-MM-DD ('last week').")] string? from = null,
+        [Description("The last day of the range, YYYY-MM-DD.")] string? to = null)
     {
-        var day = string.IsNullOrWhiteSpace(date) ? "" : $" and date {date.Trim()}";
-        var conflictsNote = string.IsNullOrWhiteSpace(date) ? "" : " Conflicts are not filtered by date: say so if any are from other days.";
+        var range = !string.IsNullOrWhiteSpace(date) ? $" and date {date.Trim()}"
+            : !string.IsNullOrWhiteSpace(from) || !string.IsNullOrWhiteSpace(to)
+                ? (string.IsNullOrWhiteSpace(from) ? "" : $" and from {from.Trim()}") + (string.IsNullOrWhiteSpace(to) ? "" : $" and to {to.Trim()}")
+                : "";
+        var day = range;
+        var conflictsNote = range.Length == 0 ? "" : " Conflicts are not filtered by date: say so if any are from other days.";
         return Prompt("Triage my Träwelling inbox", $"""
             Help me sort out my Träwelling inbox in OVDB.
 
@@ -217,7 +224,8 @@ public class OvdbPrompts(TimeProvider timeProvider)
                  is the right city's, as a line number recurs elsewhere. If the check-in's line is only a kind of train
                  ('Sprinter'), search by station_id (where I got on) and route_type instead, keep the relations that call
                  at both stops in that order, and say the line number is a guess when more than one fits. Lines listed
-                 with same_ends_as usually call at the same stops: look up one of them, not each. Then
+                 with same_ends_as have the same ends and as many stops: look up one of them, not each. Lines with the
+                 same ends but more stops are the stopping service: a Sprinter is more likely that one. Then
                  osm_line_stops for the two stops, then
                  prepare_import_route with then_add_trip holding just its traewelling_status_id: the route and the trip in
                  one change, and the check-in leaves the inbox.
@@ -239,7 +247,9 @@ public class OvdbPrompts(TimeProvider timeProvider)
             2. query_trips with filter lacks ['operator'], then lacks ['route_type'], then lacks ['country'], each with
                group_by 'route_type': the total is the number of trips with that gap, the groups say of which kind, and an
                empty result means no gap. Walking, cycling and other types that are not public transport have no operator
-               by nature: report them apart, not as gaps.
+               by nature: report them apart, not as gaps. Then lacks ['operator_link'], group_by 'operator': operators
+               typed on a route but not linked to one of OVDB's ('Keolis Lyon', 'NS/Keolis'). Their trips are missing from
+               per-operator totals; linking is done in the app (Operators › connect routes).
             3. Times: query_trips with filter lacks ['times'] and group_by 'year'. That shows whether trips without times
                are old history or recent gaps. Do not list their routes.
             4. Line numbers: lacks ['line_number'] with the public-transport route types, group_by 'route_type', then by
@@ -258,7 +268,9 @@ public class OvdbPrompts(TimeProvider timeProvider)
 
             If I ask about one kind of transport ("mainly the trains"), add it to every call: train_only true for trains,
             otherwise route_types. train_only includes the cable and rack railways I count as trains, and "buses" may or
-            may not include rail-replacement and on-demand types: say which types you counted. If I ask about a period
+            may not include rail-replacement and on-demand types: say which types you counted. If I ask about one
+            operator, add operators [its id, from resolve kind 'operator'] to every call and skip the operator gaps; say
+            that routes where its name is only typed ('NS International / DB') are not in. If I ask about a period
             ("the last two years", "since the summer"), add from and to to every call, say which dates you took, and
             skip the counts by year.
 

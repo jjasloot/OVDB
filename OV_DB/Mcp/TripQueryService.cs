@@ -57,7 +57,9 @@ public sealed class TripFilter
     [Description(
         "Only trips missing all of these: 'operator' (no operator linked and none typed on the route — the '(no operator)' " +
         "group), 'times' (no duration: a departure or arrival time is missing — what trips_without_duration counts), " +
-        "'route_type', 'line_number', 'country' (the route lies in no country). For finding gaps to fill.")]
+        "'route_type', 'line_number', 'country' (the route lies in no country), 'operator_link' (an operator is typed on the " +
+        "route but not linked to one of OVDB's: such trips are missing from per-operator totals and operator filters). For " +
+        "finding gaps to fill.")]
     public string[]? Lacks { get; set; }
 }
 
@@ -347,7 +349,8 @@ public class TripQueryService(OVDBDatabaseContext dbContext, IStationTripMatcher
                     "route_type" => query.Where(ri => ri.Route.RouteTypeId == null),
                     "line_number" => query.Where(ri => ri.Route.LineNumber == null || ri.Route.LineNumber.Trim() == ""),
                     "country" => query.Where(ri => !ri.Route.Regions.Any(r => r.ParentRegionId == null)),
-                    _ => throw new McpException($"lacks takes 'operator', 'times', 'route_type', 'line_number' or 'country'; got '{what}'.")
+                    "operator_link" => query.Where(ri => !ri.Route.Operators.Any() && ri.Route.OperatingCompany != null && ri.Route.OperatingCompany.Trim() != ""),
+                    _ => throw new McpException($"lacks takes 'operator', 'operator_link', 'times', 'route_type', 'line_number' or 'country'; got '{what}'.")
                 };
             }
             applied["lacks"] = missing;

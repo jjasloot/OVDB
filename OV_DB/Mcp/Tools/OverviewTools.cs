@@ -161,6 +161,7 @@ public class OverviewTools(OVDBDatabaseContext dbContext, TripQueryService trips
         [Description("Most candidates to return. Default 10, at most 100.")] int? limit = null,
         [Description("Skip this many candidates: for the next page of a long list (total says how many there are).")] int? offset = null,
         [Description("Stations only: just the ones the user has a visit record for.")] bool? only_visited = null,
+        [Description("Stations only, with near_lat/near_lng: just the ones within this many km (at most 200). Without it a list reaches as far as its limit takes it.")] double? radius_km = null,
         CancellationToken cancellationToken = default)
     {
         var userId = lookups.Begin(user);
@@ -178,7 +179,7 @@ public class OverviewTools(OVDBDatabaseContext dbContext, TripQueryService trips
         switch (normalisedKind)
         {
             case "station":
-                await StationsAsync(result, userId, text, near_lat, near_lng, skip, max, only_visited == true, dutch, cancellationToken);
+                await StationsAsync(result, userId, text, near_lat, near_lng, skip, max, only_visited == true, dutch, cancellationToken, radius_km);
                 break;
             case "operator":
                 await OperatorsAsync(result, userId, text, skip, max, cancellationToken);
@@ -217,7 +218,7 @@ public class OverviewTools(OVDBDatabaseContext dbContext, TripQueryService trips
 
     public const int MaxResolve = 100;
 
-    private async Task StationsAsync(ResolveResult result, int userId, string? text, double? nearLat, double? nearLng, int skip, int max, bool onlyVisited, bool dutch, CancellationToken cancellationToken)
+    private async Task StationsAsync(ResolveResult result, int userId, string? text, double? nearLat, double? nearLng, int skip, int max, bool onlyVisited, bool dutch, CancellationToken cancellationToken, double? radiusKm = null)
     {
         var near = nearLat.HasValue && nearLng.HasValue;
         if (nearLat.HasValue != nearLng.HasValue)
@@ -238,6 +239,27 @@ public class OverviewTools(OVDBDatabaseContext dbContext, TripQueryService trips
         if (onlyVisited)
         {
             stations = stations.Where(s => s.StationVisits.Any(v => v.UserId == userId));
+        }
+        if (radiusKm is { } radius)
+        {
+            if (!near)
+            {
+                throw new McpException("radius_km goes with near_lat and near_lng.");
+            }
+            if (radius <= 0 || radius > 200)
+            {
+                throw new McpException("radius_km must be more than 0 and at most 200.");
+            }
+            // A box first (an index can use it), the circle after.
+            var dLat = radius / 110.574;
+            var dLng = radius / (111.320 * Math.Max(0.1, Math.Cos(nearLat!.Value * Math.PI / 180.0)));
+            double south = nearLat.Value - dLat, north = nearLat.Value + dLat, west = nearLng!.Value - dLng, east = nearLng.Value + dLng;
+            var inBox = await stations
+                .Where(s => s.Lattitude >= south && s.Lattitude <= north && s.Longitude >= west && s.Longitude <= east)
+                .Select(s => new { s.Id, s.Lattitude, s.Longitude })
+                .ToListAsync(cancellationToken);
+            var within = inBox.Where(s => Haversine(nearLat.Value, nearLng.Value, s.Lattitude, s.Longitude) <= radius).Select(s => s.Id).ToList();
+            stations = stations.Where(s => within.Contains(s.Id));
         }
         result.Total = await stations.CountAsync(cancellationToken);
 

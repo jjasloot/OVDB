@@ -35,7 +35,7 @@ public class OsmLineServiceTests
         });
 
         Assert.Equal(
-            """[out:json][timeout:60];relation["route"="train"]["ref"="RE19"]["network"~"VRR",i]["operator"~"Abellio",i];out tags center;""",
+            """[out:json][timeout:60];relation["route"="train"]["ref"="RE19"]["network"~"VRR",i]["operator"~"Abellio",i];out body center;""",
             query);
     }
 
@@ -47,7 +47,7 @@ public class OsmLineServiceTests
         Assert.Contains("""node(around:500,52.145,6.194)["public_transport"~"^(stop_position|platform)$"]""", query);
         Assert.Contains("""way(around:500,52.145,6.194)["public_transport"~"^(stop_position|platform)$"]""", query);
         // Any route, as long as one of those is a member of it.
-        Assert.Contains("""(relation(bn.near)["route"];relation(bw.near)["route"];);out tags center;""", query);
+        Assert.Contains("""(relation(bn.near)["route"];relation(bw.near)["route"];);out body center;""", query);
     }
 
     [Fact]
@@ -299,11 +299,13 @@ public class ImporterControllerTests
 /// </summary>
 public class McpOsmToolsTests
 {
-    private static async Task<(OsmTools Tools, FakeOverpass Overpass, ManualClock Clock)> SetUpAsync(params (long Id, string Ref, string Route, string From, string To)[] found)
+    private static Task<(OsmTools Tools, FakeOverpass Overpass, ManualClock Clock)> SetUpAsync(params (long Id, string Ref, string Route, string From, string To)[] found) =>
+        SetUpAsync(Overpass(found));
+
+    private static async Task<(OsmTools Tools, FakeOverpass Overpass, ManualClock Clock)> SetUpAsync(FakeOverpass overpass)
     {
         var context = await SeedAsync();
         var matcher = await MatcherAsync(context);
-        var overpass = Overpass(found);
         var clock = new ManualClock();
         var service = Service(overpass, clock);
         var lookups = Lookups(context);
@@ -356,9 +358,11 @@ public class McpOsmToolsTests
     [Fact]
     public async Task LinesBetweenTheSameEndsAreSaidToBe()
     {
-        var (tools, _, _) = await SetUpAsync(
-            (1, "8100", "train", "Zutphen", "Winterswijk"), (2, "8200", "train", "Zutphen", "Winterswijk"),
-            (3, "8300", "train", "Winterswijk", "Zutphen"), (4, "RS 31", "train", "Zutphen", "Lichtenvoorde"));
+        var (tools, _, _) = await SetUpAsync(OverpassWithStops(
+            (1, "8100", "train", "Zutphen", "Winterswijk", 5), (2, "8200", "train", "Zutphen", "Winterswijk", 5),
+            (3, "8300", "train", "Winterswijk", "Zutphen", 5), (4, "RS 31", "train", "Zutphen", "Lichtenvoorde", 5),
+            // The stopping service on the same ends as the express: not the same stops.
+            (5, "L-28", "train", "Zutphen", "Winterswijk", 13)));
 
         var result = await tools.FindLines(As(Me), station_id: Zutphen);
 
@@ -367,6 +371,8 @@ public class McpOsmToolsTests
         // The other way round is another calling order; a different end is another line.
         Assert.Null(result.Lines.Single(l => l.Ref == "8300").SameEndsAs);
         Assert.Null(result.Lines.Single(l => l.Ref == "RS 31").SameEndsAs);
+        Assert.Null(result.Lines.Single(l => l.Ref == "L-28").SameEndsAs);
+        Assert.Equal((5, 13), (result.Lines.Single(l => l.Ref == "8100").Stops, result.Lines.Single(l => l.Ref == "L-28").Stops));
     }
 
     [Fact]
@@ -470,8 +476,8 @@ public class McpOsmToolsTests
         Assert.Equal(["stopped", "got_on_off", null, "no", "got_on_off", "no"], result.Stops.Select(s => s.Visited));
         Assert.Equal("Vorden, Station", result.Stops[2].Name);
         Assert.Equal(ZutphenStop, result.Stops[1].OsmStopId);
-        // The station's own name is only repeated where it differs from the stop's.
-        Assert.All(result.Stops, stop => Assert.Null(stop.Station));
+        // OpenStreetMap's name is only added where it differs from the station's.
+        Assert.All(result.Stops, stop => Assert.Null(stop.OsmName));
         Assert.Equal(5, result.OvdbStations);
         Assert.Contains(result.Notes, note => note.Contains("only has railway stations"));
     }

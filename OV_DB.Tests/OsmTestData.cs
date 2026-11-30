@@ -61,7 +61,11 @@ internal static class OsmTestData
         new(new MemoryCache(new MemoryCacheOptions { SizeLimit = 100_000 }), overpass, NullLogger<OsmLineService>.Instance, clock ?? TimeProvider.System);
 
     /// <summary>An Overpass that knows the test relation and one search result per id given.</summary>
-    public static FakeOverpass Overpass(params (long Id, string Ref, string Route, string From, string To)[] found) => new()
+    public static FakeOverpass Overpass(params (long Id, string Ref, string Route, string From, string To)[] found) =>
+        OverpassWithStops(found.Select(l => (l.Id, l.Ref, l.Route, l.From, l.To, 3)).ToArray());
+
+    /// <summary>The same, with each line's number of stops given (its stop members).</summary>
+    public static FakeOverpass OverpassWithStops(params (long Id, string Ref, string Route, string From, string To, int Stops)[] found) => new()
     {
         Answer = query => query.Contains($"relation({Relation})") ? RelationJson()
             : query.Contains($"relation({TracklessRelation})") ? RelationJson(track: false)
@@ -70,10 +74,22 @@ internal static class OsmTestData
     };
 
     public static string SearchJson(params (long Id, string Ref, string Route, string From, string To)[] found) =>
+        SearchJson(found.Select(l => (l.Id, l.Ref, l.Route, l.From, l.To, 3)).ToArray());
+
+    public static string SearchJson(params (long Id, string Ref, string Route, string From, string To, int Stops)[] found) =>
         JsonConvert.SerializeObject(new
         {
             elements = found.Select(line => new
             {
+                // A stop position and a platform per stop, and a way of track: what "out body" lists.
+                members = Enumerable.Range(0, line.Stops)
+                    .SelectMany(i => new object[]
+                    {
+                        new { type = "node", @ref = line.Id * 100 + i, role = "stop" },
+                        new { type = "node", @ref = line.Id * 100 + 50 + i, role = "platform" }
+                    })
+                    .Append(new { type = "way", @ref = line.Id * 100 + 99, role = "" })
+                    .ToArray(),
                 type = "relation",
                 id = line.Id,
                 tags = new Dictionary<string, string>

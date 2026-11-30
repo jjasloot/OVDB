@@ -267,6 +267,19 @@ public class McpQueryFeedbackTests
         Assert.Equal(103, town.Matches[0].Id);
     }
 
+    [Fact]
+    public async Task StationsNearAPlaceCanBeKeptWithinARadius()
+    {
+        var tools = await OverviewToolsAsync(await SeedAsync());
+
+        // Around Zutphen: Dieren is about 12 km away, Winterswijk about 40.
+        var close = await tools.Resolve(As(Me), "station", null, 52.145, 6.194, limit: 100, radius_km: 15);
+        var noPlace = await Assert.ThrowsAsync<ModelContextProtocol.McpException>(() => tools.Resolve(As(Me), "station", "Zutphen", radius_km: 15));
+
+        Assert.Equal([Zutphen, Dieren], close.Matches.Select(m => m.Id!.Value));
+        Assert.Contains("near_lat", noPlace.Message);
+    }
+
     [Theory]
     [InlineData("Köln Hbf", new[] { "köln hbf", "köln hauptbahnhof" })]
     [InlineData("Utrecht CS", new[] { "utrecht cs", "utrecht centraal" })]

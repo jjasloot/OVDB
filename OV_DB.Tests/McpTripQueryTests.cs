@@ -62,6 +62,21 @@ public class McpTripQueryTests
     }
 
     [Fact]
+    public async Task AnOperatorOnlyTypedOnTheRouteIsAGapOfItsOwn()
+    {
+        var context = await SeedAsync();
+        context.Routes.Single(r => r.RouteId == UtrechtTram).OperatingCompany = "U-OV";
+        await context.SaveChangesAsync();
+        var tools = await TripToolsAsync(context);
+
+        var unlinked = await tools.QueryTrips(As(Me), new TripFilter { Lacks = ["operator_link"] }, null, null, null, null, null, null, null);
+        var none = await tools.QueryTrips(As(Me), new TripFilter { Lacks = ["operator"] }, null, null, null, null, null, null, null);
+
+        Assert.Equal([7, 8], unlinked.Trips.Select(t => t.TripId).Order());
+        Assert.Equal(0, none.Total.Count);
+    }
+
+    [Fact]
     public async Task FilteringOnBothMapsStillCountsTheSharedTripOnce()
     {
         var result = await QueryAsync(new TripFilter { Maps = [MainMap, TramMap] });

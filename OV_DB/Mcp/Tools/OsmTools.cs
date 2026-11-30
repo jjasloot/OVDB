@@ -106,13 +106,15 @@ public class OsmTools(OVDBDatabaseContext dbContext, IOsmLineService osm, OsmLin
             RouteType = l.Route,
             Colour = l.Colour,
             Service = string.IsNullOrWhiteSpace(l.Service) ? null : l.Service,
+            Stops = l.StopCount,
             MapperNote = l.Fixme
         }).ToList();
-        // Lines with other numbers between the same two ends (NS's 8100–8400, all Amsterdam Centraal –
-        // Hoofddorp) usually call at the same stops: say so, so one stop lookup does for all of them.
+        // Lines with other numbers between the same two ends and as many stops (NS's 8100–8400, all
+        // Amsterdam Centraal – Hoofddorp) call at the same stops: say so, so one stop lookup does for
+        // all. Same ends alone is not enough: an express and the stopping service share them.
         foreach (var sameEnds in lines
-            .Where(l => !string.IsNullOrWhiteSpace(l.From) && !string.IsNullOrWhiteSpace(l.To) && !string.IsNullOrWhiteSpace(l.Ref))
-            .GroupBy(l => (From: l.From!.Trim().ToLowerInvariant(), To: l.To!.Trim().ToLowerInvariant(), l.RouteType)))
+            .Where(l => !string.IsNullOrWhiteSpace(l.From) && !string.IsNullOrWhiteSpace(l.To) && !string.IsNullOrWhiteSpace(l.Ref) && l.Stops is > 0)
+            .GroupBy(l => (From: l.From!.Trim().ToLowerInvariant(), To: l.To!.Trim().ToLowerInvariant(), l.RouteType, l.Stops)))
         {
             var refs = sameEnds.Select(l => l.Ref!.Trim()).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
             if (refs.Count < 2)
@@ -184,9 +186,11 @@ public class OsmTools(OVDBDatabaseContext dbContext, IOsmLineService osm, OsmLin
         {
             Order = index + 1,
             OsmStopId = stop.Id,
-            Name = OsmLineReader.StopName(stop),
+            // The OVDB station's own name where the stop is one: OpenStreetMap's name can lead with a
+            // city quarter ("Rotes Quartier, Bern" for Bern).
+            Name = stations[index]?.StationName ?? OsmLineReader.StopName(stop),
+            OsmName = stations[index] is { } station && !SameName(station.StationName, stop) ? OsmLineReader.StopName(stop) : null,
             StationId = stations[index]?.StationId,
-            Station = stations[index] is { } station && !SameName(station.StationName, stop) ? station.StationName : null,
             Visited = stations[index] is { } matched
                 ? visits.TryGetValue(matched.StationId, out var visit) ? McpLookups.VisitLevel(visit) : "no"
                 : null
@@ -241,7 +245,8 @@ public class OsmTools(OVDBDatabaseContext dbContext, IOsmLineService osm, OsmLin
                 return item;
             }
             item.StationId = fact.Id;
-            item.Station = SameName(fact.Name, stop) ? null : fact.Name;
+            item.OsmName = SameName(fact.Name, stop) ? null : item.Name;
+            item.Name = fact.Name;
             item.Visited = fact.Visited;
             item.FirstGotOnOff = fact.Visit?.FirstGotOnOff;
             item.FirstStopped = fact.Visit?.FirstStopped;
@@ -392,7 +397,9 @@ public sealed class OsmLineItem
     public string? Colour { get; set; }
     /// <summary>OpenStreetMap's <c>service</c> tag: commuter, regional, long_distance, high_speed, night… — which trains stop most.</summary>
     public string? Service { get; set; }
-    /// <summary>Other lines in this result between the same two ends, the same way: they usually call at the same stops.</summary>
+    /// <summary>How many stops the line lists in OpenStreetMap: an express and the stopping service on the same ends differ here.</summary>
+    public int? Stops { get; set; }
+    /// <summary>Other lines in this result between the same two ends, the same way, with as many stops: one stop lookup does for them all.</summary>
     public List<string>? SameEndsAs { get; set; }
     /// <summary>The relation's <c>fixme</c> tag: what its mappers say is wrong or missing.</summary>
     public string? MapperNote { get; set; }
@@ -425,11 +432,12 @@ public sealed class OsmStopItem
 {
     public int Order { get; set; }
     public long OsmStopId { get; set; }
+    /// <summary>The OVDB station's name where the stop is one, else OpenStreetMap's.</summary>
     public string Name { get; set; } = "";
+    /// <summary>OpenStreetMap's name for the stop, where it differs from the OVDB station's.</summary>
+    public string? OsmName { get; set; }
     /// <summary>The OVDB station this stop is; absent when it is none.</summary>
     public int? StationId { get; set; }
-    /// <summary>The station's name in OVDB, when it differs from the stop's.</summary>
-    public string? Station { get; set; }
     /// <summary>The user's own visit record; absent when the stop is not an OVDB station.</summary>
     public string? Visited { get; set; }
 }
@@ -450,9 +458,11 @@ public sealed class LineHistoryStop
 {
     public int Order { get; set; }
     public long OsmStopId { get; set; }
+    /// <summary>The OVDB station's name where the stop is one, else OpenStreetMap's.</summary>
     public string Name { get; set; } = "";
+    /// <summary>OpenStreetMap's name for the stop, where it differs from the OVDB station's.</summary>
+    public string? OsmName { get; set; }
     public int? StationId { get; set; }
-    public string? Station { get; set; }
     public string? Visited { get; set; }
     public string? FirstGotOnOff { get; set; }
     public string? FirstStopped { get; set; }

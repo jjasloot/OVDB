@@ -31,7 +31,7 @@ public class TraewellingTools(OVDBDatabaseContext dbContext, ITrawellingService 
         "trips yet (newest first) — a journey the user asks about may be here rather than in query_trips. kind 'conflicts': " +
         "imported trips whose check-in was edited or deleted on Träwelling afterwards. This reads what OVDB has stored; it " +
         "does not contact Träwelling, so it is as fresh as 'last_sync_utc'. With 'date', only the check-ins departing that " +
-        "day. from_station_id and to_station_id are the OVDB stations at the check-in's stops, where OVDB has one (query_trips " +
+        "day, or with 'from' and 'to' a range of days ('last week'). from_station_id and to_station_id are the OVDB stations at the check-in's stops, where OVDB has one (query_trips " +
         "with filter stations [both] and stations_match 'all' finds the user's routes between them). To import an unimported check-in, prepare_add_trip with its status_id and the route it was ridden on; to ignore " +
         "one, or resolve a conflict, prepare_traewelling_action.")]
     public async Task<TraewellingInboxResult> TraewellingInbox(
@@ -39,6 +39,8 @@ public class TraewellingTools(OVDBDatabaseContext dbContext, ITrawellingService 
         [Description("'unimported' or 'conflicts'.")] string kind,
         [Description("Most items to return. Default 20, at most 100.")] int? limit = null,
         [Description("kind 'unimported' only: just the check-ins departing on this day (local date at the station), YYYY-MM-DD.")] string? date = null,
+        [Description("kind 'unimported' only, instead of date: the first day of a range, YYYY-MM-DD (with to, or alone for 'since').")] string? from = null,
+        [Description("kind 'unimported' only: the last day of the range, YYYY-MM-DD.")] string? to = null,
         CancellationToken cancellationToken = default)
     {
         var userId = lookups.Begin(user);
@@ -77,11 +79,30 @@ public class TraewellingTools(OVDBDatabaseContext dbContext, ITrawellingService 
         {
             List<Models.TrawellingTripDto> stored;
             int total, unreadable;
-            if (TripQueryService.ParseDay(date, "date") is { } day)
+            var day = TripQueryService.ParseDay(date, "date");
+            var first = TripQueryService.ParseDay(from, "from");
+            var last = TripQueryService.ParseDay(to, "to");
+            if (day != null && (first != null || last != null))
             {
-                // Stored departures are UTC and the day is local: a generous window, then the local date.
-                (stored, _, unreadable) = await traewelling.GetStoredCheckInsAsync(userId, day.AddHours(-14), day.AddDays(1).AddHours(14), McpLookups.MaxRows, cancellationToken);
-                stored = stored.Where(t => (t.Transport?.Origin?.DepartureReal ?? t.Transport?.Origin?.DepartureScheduled)?.Date == day).ToList();
+                throw new McpException("Give date for one day, or from and to for several; not both.");
+            }
+            if (day is { } one)
+            {
+                (first, last) = (one, one);
+            }
+            if (first != null || last != null)
+            {
+                if (first > last)
+                {
+                    throw new McpException("from is after to.");
+                }
+                // Stored departures are UTC and the days are local: a generous window, then the local date.
+                var since = first ?? DateTime.MinValue.AddDays(1);
+                var until = last ?? DateTime.MaxValue.AddDays(-2);
+                (stored, _, unreadable) = await traewelling.GetStoredCheckInsAsync(userId,
+                    first?.AddHours(-14), last?.AddDays(1).AddHours(14), McpLookups.MaxRows, cancellationToken);
+                stored = stored.Where(t => (t.Transport?.Origin?.DepartureReal ?? t.Transport?.Origin?.DepartureScheduled)?.Date is { } local
+                    && local >= since && local <= until).ToList();
                 total = stored.Count;
                 stored = stored.Take(max).ToList();
             }

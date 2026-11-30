@@ -549,6 +549,20 @@ public class McpImportRouteTests
         Assert.DoesNotContain(prepared.Warnings, w => w.Contains("(route 62"));
     }
 
+    [Theory]
+    [InlineData("train", "S1: Bern => Thun", "Bern", "Thun")]
+    [InlineData("tram", "S1: Rotes Quartier, Bern => Thun, Bahnhof", "Rotes Quartier, Bern", "Thun, Bahnhof")]
+    public void ATrainLinesEndsTakeTheirOvdbNames_OtherLinesKeepTheImportersNames(string route, string name, string from, string to)
+    {
+        var line = new OSMLineDTO { Ref = "S1", Name = "S1: Rotes Quartier, Bern => Thun, Bahnhof", From = "Rotes Quartier, Bern", To = "Thun, Bahnhof" };
+        var relation = new OsmRelationData { Tags = new Dictionary<string, string> { ["route"] = route } };
+
+        ImportRouteChange.UseStationNames(line, relation,
+            [new StationCandidate(1, "Bern", VisitEvidence.Stopover, 40), null, new StationCandidate(2, "Thun", VisitEvidence.Stopover, 60)]);
+
+        Assert.Equal((name, from, to), (line.Name, line.From, line.To));
+    }
+
     [Fact]
     public async Task WithATrip_TheSectionsStopsAreProposed_EndsAsGotOnOff_BetweenAsStopped()
     {

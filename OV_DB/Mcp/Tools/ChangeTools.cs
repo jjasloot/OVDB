@@ -37,6 +37,11 @@ public class ChangeTools(
         "If station_visits lists stations, ask separately which of them to mark visited — never mark one unasked. " +
         "Only after a clear yes: apply_change with this change_id.";
 
+    /// <summary>The same, for a preview that proposes no station visits.</summary>
+    private const string AfterPrepareNoVisits =
+        "Nothing has been saved. Show the user the summary, the details and every warning, and ask whether to go ahead. " +
+        "Only after a clear yes: apply_change with this change_id.";
+
     [McpServerTool(Name = "prepare_add_trip", Title = "Prepare adding a trip", ReadOnly = true, Idempotent = false, OpenWorld = false)]
     [Authorize(Policy = McpTokenAuthenticationHandler.WritePolicy)]
     [Description(
@@ -85,7 +90,7 @@ public class ChangeTools(
             StationVisitsNote = preview.StationVisitsNote,
             Undo = preview.Undo,
             ExpiresAtUtc = McpChangeService.Utc(change.ExpiresAt),
-            Next = AfterPrepare
+            Next = preview.StationVisits is { Count: > 0 } ? AfterPrepare : AfterPrepareNoVisits
         };
 
     [McpServerTool(Name = "prepare_mark_visit", Title = "Prepare marking a station visited", ReadOnly = true, Idempotent = false, OpenWorld = false)]

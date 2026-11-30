@@ -664,6 +664,19 @@ city line; a route with no ends gave "the route's ends are  – ."; and the gaps
 a missing property by year (bus vehicle types were simply not recorded before 2020) and says
 which types "buses" covered.
 
+**Tested a seventh time 2026-12-01** (2025 hours per country by train, Antwerpen and Bern by
+train, Den Haag by tram, last week's check-ins, "what I rode with NS"). Hours per country add up
+(565.24 of 565.25 h), the operator link and the operator tie-break work. Found and fixed since:
+`same_ends_as` paired an express with its stopping service (IC-09/L-28 Antwerpen–Leuven: 7 stops
+against 13), so it now also needs as many stops, and each line carries `stops`; the section's
+end label sat beside the stop before it (a spot nearer another stop is now refused; a name that
+must show goes further out with a leader); operators typed on a route but not linked to OVDB's
+were invisible (`lacks ['operator_link']`); the free shortcut around Groningen reached 77 km away
+(`radius_km` on `resolve` near); stop names led with a city quarter ("Rotes Quartier, Bern":
+`osm_line_stops` and `line_history` now give the OVDB name, with `osm_name` aside, and a train
+line is imported under its OVDB station names); and the inbox took one day or all (now `from`
+and `to`, in the prompt too).
+
 **Tested a sixth time 2026-12-01** (2024 country by country, Groningen by train, Rotterdam by
 metro, Saturday's check-ins, "the trips abroad"). Km per country checked out on every
 cross-border route of 2024 and adds up to the total. Found and fixed since: the `query_trips`
