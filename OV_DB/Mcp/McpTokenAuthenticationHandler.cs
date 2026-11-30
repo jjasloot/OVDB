@@ -31,6 +31,8 @@ public class McpTokenAuthenticationHandler(
     public const string SchemeName = "mcp";
     public const string TokenIdClaim = "mcp_token_id";
     public const string ScopeClaim = "mcp_scope";
+    /// <summary>Set when the token's user wants their app to ask them before a change is saved.</summary>
+    public const string ConfirmInClientClaim = "mcp_confirm_in_client";
     public const string WriteScope = "write";
     /// <summary>Policy for tools that change data: an MCP token that was granted write access.</summary>
     public const string WritePolicy = "McpWrite";
@@ -66,6 +68,10 @@ public class McpTokenAuthenticationHandler(
         if (token.CanWrite)
         {
             claims.Add(new Claim(ScopeClaim, WriteScope));
+        }
+        if (token.CanWrite && token.ConfirmInClient)
+        {
+            claims.Add(new Claim(ConfirmInClientClaim, "true"));
         }
 
         var principal = new ClaimsPrincipal(new ClaimsIdentity(claims, SchemeName));

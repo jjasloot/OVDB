@@ -712,6 +712,12 @@ public sealed class DiagramRenderer(IFontLoader fontLoader) : IDiagramRenderer
             case DiagramStationStyle.Passed:
                 ctx.Fill(palette.Muted, new EllipsePolygon(x, y, radius));
                 break;
+            case DiagramStationStyle.Plain:
+                // A square: no statement about a visit, and never to be mistaken for "stopped here".
+                var half = radius * 0.85f;
+                ctx.Fill(background, new RectangularPolygon(x - half - 1.2f, y - half - 1.2f, 2 * half + 2.4f, 2 * half + 2.4f));
+                ctx.Fill(palette.Text, new RectangularPolygon(x - half, y - half, 2 * half, 2 * half));
+                break;
             default:
                 ctx.Fill(palette.Text, new EllipsePolygon(x, y, radius));
                 break;

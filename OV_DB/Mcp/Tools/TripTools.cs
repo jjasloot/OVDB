@@ -38,6 +38,9 @@ public class TripTools(TripQueryService trips, McpLookups lookups)
         "With group_by 'country', 'region' or 'operator' a trip can fall in several groups (a cross-border trip counts in " +
         "every country it crosses, with its whole distance): the result then has groups_overlap=true and the groups do not " +
         "add up to 'total' — quote 'total' for the overall figure. " +
+        "group_by 'station' counts a trip at the stations at both ends of its route (any mode, within 300 m of where it starts or " +
+        "ends); station_history counts the trips that reach a station in any way, trains only where a train does — so the two " +
+        "numbers differ by design. " +
         "Times: start/end are the actual departure and arrival as the station clock showed them (local, no time zone); delays " +
         "compare them with the timetable times where both are known. Hours are the stored duration, which accounts for a trip " +
         "crossing time zones. A trip's 'link' opens the list of all trips on its route in the app. " +
@@ -52,6 +55,7 @@ public class TripTools(TripQueryService trips, McpLookups lookups)
         [Description("Most rows to return (trips or groups). Default 50, at most 500.")] int? limit = null,
         [Description("Skip this many rows: the next page of a long list ('truncated' says how many there are).")] int? offset = null,
         [Description("Listing trips: also show these trip properties (keys from get_profile) for each trip, or [\"*\"] for all of them.")] string[]? show_properties = null,
+        [Description("With group_by: only groups with at least this many trips (e.g. 2 for \"ridden more than once\"). 'total_groups' still counts them all.")] int? min_count = null,
         CancellationToken cancellationToken = default)
     {
         var userId = lookups.Begin(user);
@@ -86,7 +90,7 @@ public class TripTools(TripQueryService trips, McpLookups lookups)
             grouping = grouping.StartsWith(TripQueryService.PropertyGroupPrefix, StringComparison.OrdinalIgnoreCase)
                 ? TripQueryService.PropertyGroupPrefix + grouping[TripQueryService.PropertyGroupPrefix.Length..].Trim()
                 : grouping.ToLowerInvariant();
-            await GroupAsync(result, set, grouping, metrics, sort, direction, skip, max, userId, dutch, cancellationToken);
+            await GroupAsync(result, set, grouping, metrics, sort, direction, skip, max, userId, dutch, cancellationToken, min_count);
         }
         return result;
     }
@@ -277,7 +281,8 @@ public class TripTools(TripQueryService trips, McpLookups lookups)
         var missing = set.Trips.Count - known.Count();
         if (missing > 0 && by is not ("newest" or "oldest" or "longest" or "shortest" or "km"))
         {
-            result.Notes = [.. result.Notes ?? [], $"{missing} of the {set.Trips.Count} trips have no {by} (no times, or no timetable times) and come last."];
+            var why = by is "hours" or "speed_kmh" ? "no start and end time" : "no actual and timetable time both";
+            result.Notes = [.. result.Notes ?? [], $"{missing} of the {set.Trips.Count} trips have no {by} ({why}) and come last: the ranking covers only the others."];
         }
         var page = ordered.Skip(skip).Take(max).ToList();
 
@@ -333,7 +338,7 @@ public class TripTools(TripQueryService trips, McpLookups lookups)
     /// <summary>Average speed of one trip; only where its duration is known.</summary>
     private static double? SpeedOf(TripRow trip) => trip.DurationHours is > 0 ? trip.DistanceKm / trip.DurationHours : null;
 
-    private async Task GroupAsync(TripQueryResult result, TripSet set, string groupBy, string[]? metrics, string? sort, bool? direction, int skip, int max, int userId, bool dutch, CancellationToken cancellationToken)
+    private async Task GroupAsync(TripQueryResult result, TripSet set, string groupBy, string[]? metrics, string? sort, bool? direction, int skip, int max, int userId, bool dutch, CancellationToken cancellationToken, int? minCount = null)
     {
         var wanted = (metrics is { Length: > 0 } ? metrics : DefaultMetrics).Select(m => m.Trim().ToLowerInvariant()).Distinct().ToArray();
         var unknown = wanted.Except(Metrics).ToList();
@@ -364,6 +369,12 @@ public class TripTools(TripQueryService trips, McpLookups lookups)
             row.SortKm = g.Trips.Sum(t => t.DistanceKm);
             return (Group: g, Row: row);
         }).ToList();
+        result.TotalGroups = rows.Count;
+        if (minCount is > 1)
+        {
+            rows = rows.Where(r => r.Group.Trips.Count >= minCount).ToList();
+            result.GroupsShownMinCount = minCount;
+        }
 
         var order = sort?.Trim().ToLowerInvariant();
         if (string.IsNullOrEmpty(order))
@@ -514,6 +525,10 @@ public sealed class TripQueryResult
     public int Returned { get; set; }
     /// <summary>Where this page starts, when it is not the first.</summary>
     public int? Offset { get; set; }
+    /// <summary>With group_by: how many groups there are in all, before min_count and paging.</summary>
+    public int? TotalGroups { get; set; }
+    /// <summary>The min_count applied, when one was.</summary>
+    public int? GroupsShownMinCount { get; set; }
     public string? Truncated { get; set; }
     public List<string>? Notes { get; set; }
 }

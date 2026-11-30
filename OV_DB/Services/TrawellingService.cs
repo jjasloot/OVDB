@@ -339,9 +339,48 @@ namespace OV_DB.Services
                 .ThenByDescending(s => s.TrawellingStatusId)
                 .ThenByDescending(s => s.Id); // UUID-only rows have no number to order by
 
-        public async Task<(List<TrawellingTripDto> Trips, int Total, int Unreadable)> GetStoredInboxAsync(int userId, int limit, CancellationToken cancellationToken = default)
+        public Task<(List<TrawellingTripDto> Trips, int Total, int Unreadable)> GetStoredInboxAsync(int userId, int limit, CancellationToken cancellationToken = default) =>
+            GetStoredCheckInsAsync(userId, null, null, limit, cancellationToken);
+
+        public async Task<(TrawellingTripDto Trip, TrawellingInboxStatus Row)?> GetStoredCheckInAsync(int userId, TraewellingStatusKey key, CancellationToken cancellationToken = default)
         {
-            var query = PendingInbox(userId).AsNoTracking();
+            if (key.IsEmpty)
+            {
+                return null;
+            }
+            var row = await PendingInbox(userId).AsNoTracking().WhereStatus(key).FirstOrDefaultAsync(cancellationToken);
+            if (row == null)
+            {
+                return null;
+            }
+            try
+            {
+                var status = JsonConvert.DeserializeObject<TrawellingStatus>(row.PayloadJson);
+                var trip = status == null ? null : await _mapper.MapStatusToTripDtoAsync(status);
+                if (trip == null)
+                {
+                    return null;
+                }
+                trip.Id = TraewellingStatusKey.Of(row).ToString();
+                return (trip, row);
+            }
+            catch (JsonException)
+            {
+                return null;
+            }
+        }
+
+        public async Task<(List<TrawellingTripDto> Trips, int Total, int Unreadable)> GetStoredCheckInsAsync(int userId, DateTime? departureFromUtc, DateTime? departureUntilUtc, int limit, CancellationToken cancellationToken = default)
+        {
+            IQueryable<TrawellingInboxStatus> query = PendingInbox(userId).AsNoTracking();
+            if (departureFromUtc is { } from)
+            {
+                query = query.Where(s => s.DepartureAt >= from);
+            }
+            if (departureUntilUtc is { } until)
+            {
+                query = query.Where(s => s.DepartureAt < until);
+            }
             var total = await query.CountAsync(cancellationToken);
             var rows = await query.Take(limit).ToListAsync(cancellationToken);
 

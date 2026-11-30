@@ -30,6 +30,31 @@ public sealed class AddTripRequest
     public List<int> ExtraMaps { get; set; } = [];
     /// <summary>The stations the preview proposed: applying may mark these and no others.</summary>
     public List<int> ProposedStations { get; set; } = [];
+    /// <summary>The Träwelling check-in this trip imports (its key), as the app's own import does.</summary>
+    public string? TraewellingStatusId { get; set; }
+}
+
+/// <summary>A stored inbox row, kept so undoing an import can put the check-in back in the inbox.</summary>
+public sealed class InboxRowSnapshot
+{
+    public int? TrawellingStatusId { get; set; }
+    public string? TrawellingStatusUuid { get; set; }
+    public string PayloadJson { get; set; } = "";
+    public TrawellingInboxSource Source { get; set; }
+    public DateTime? DepartureAt { get; set; }
+    public DateTime ReceivedAt { get; set; }
+    public DateTime LastEventAt { get; set; }
+
+    public static InboxRowSnapshot Of(TrawellingInboxStatus row) => new()
+    {
+        TrawellingStatusId = row.TrawellingStatusId,
+        TrawellingStatusUuid = row.TrawellingStatusUuid,
+        PayloadJson = row.PayloadJson,
+        Source = row.Source,
+        DepartureAt = row.DepartureAt,
+        ReceivedAt = row.ReceivedAt,
+        LastEventAt = row.LastEventAt
+    };
 }
 
 /// <summary>A property (tag) on a trip: a key with a text value, or a yes/no.</summary>
@@ -47,6 +72,8 @@ public sealed class AddTripResult
     /// <summary>The trip as saved: an undo refuses once it no longer looks like this.</summary>
     public string TripSnapshot { get; set; } = "";
     public List<VisitTouched> Visits { get; set; } = [];
+    /// <summary>The inbox row the import removed, to restore on undo.</summary>
+    public InboxRowSnapshot? CheckIn { get; set; }
 }
 
 /// <summary>One station visit the change marked: how it was before, and how the change left it.</summary>
@@ -101,6 +128,8 @@ public sealed class ChangePreview
     public Dictionary<string, string> Diff { get; set; } = [];
     public List<string>? Warnings { get; set; }
     public List<StationProposal>? StationVisits { get; set; }
+    /// <summary>Why no station is proposed, when none is: so an empty list is not read as a missing field.</summary>
+    public string? StationVisitsNote { get; set; }
     /// <summary>What undoing it will do, and when it will refuse.</summary>
     public string Undo { get; set; } = "";
 }
@@ -119,6 +148,7 @@ public class AddTripChange(
     IRouteInstanceService routeInstances,
     IStationVisitService stationVisits,
     IStationTripMatcher matcher,
+    ITrawellingService traewelling,
     McpLookups lookups) : IChangeKind
 {
     public const string KindName = "add_trip";
@@ -132,9 +162,31 @@ public class AddTripChange(
 
     public async Task<(AddTripRequest Request, ChangePreview Preview)> PrepareAsync(
         int userId, int routeId, string? date, string? startTime, string? endTime, string? scheduledStartTime, string? scheduledEndTime,
-        IReadOnlyList<TripPropertyInput>? properties, IReadOnlyList<int>? extraMaps, DateTime today, CancellationToken cancellationToken)
+        IReadOnlyList<TripPropertyInput>? properties, IReadOnlyList<int>? extraMaps, DateTime today, CancellationToken cancellationToken,
+        string? traewellingStatusId = null)
     {
         var dutch = await lookups.PrefersDutchAsync(userId, cancellationToken);
+
+        // Importing a check-in: its times unless others were given, as the app's import fills them.
+        TrawellingTripDto? checkIn = null;
+        TraewellingStatusKey statusKey = default;
+        if (!string.IsNullOrWhiteSpace(traewellingStatusId))
+        {
+            statusKey = TraewellingStatusKey.Parse(traewellingStatusId.Trim());
+            var stored = await traewelling.GetStoredCheckInAsync(userId, statusKey, cancellationToken)
+                ?? throw new McpException(
+                    $"Check-in {traewellingStatusId} is not waiting in the Träwelling inbox: it may be imported or ignored already, or never have arrived. traewelling_inbox lists what is waiting.");
+            checkIn = stored.Trip;
+            statusKey = TraewellingStatusKey.Of(stored.Row);
+            var origin = checkIn.Transport?.Origin;
+            var destination = checkIn.Transport?.Destination;
+            static string? Stamp(DateTime? at) => at?.ToString("yyyy-MM-dd'T'HH:mm", CultureInfo.InvariantCulture);
+            date ??= McpLookups.Day(origin?.DepartureReal ?? origin?.DepartureScheduled);
+            startTime ??= Stamp(origin?.DepartureReal ?? origin?.DepartureScheduled);
+            endTime ??= Stamp(destination?.ArrivalReal ?? destination?.ArrivalScheduled);
+            scheduledStartTime ??= Stamp(origin?.DepartureScheduled);
+            scheduledEndTime ??= Stamp(destination?.ArrivalScheduled);
+        }
         var route = await dbContext.Routes.AsNoTracking()
             .Where(r => r.RouteId == routeId && r.RouteMaps.Any(rm => rm.Map.UserId == userId))
             .Select(r => new { r.Name, r.NameNL, r.From, r.To, r.LineNumber, Type = r.RouteType!.Name, TypeNL = r.RouteType.NameNL })
@@ -166,14 +218,22 @@ public class AddTripChange(
             ScheduledStart = scheduledStart,
             ScheduledEnd = scheduledEnd,
             Properties = cleanProperties,
-            ExtraMaps = requestedMaps
+            ExtraMaps = requestedMaps,
+            TraewellingStatusId = statusKey.IsEmpty ? null : statusKey.ToString()
         };
-        if (await routeInstances.ValidateAsync(userId, ToUpdate(request), cancellationToken) != RouteInstanceSaveStatus.Saved)
+        switch (await routeInstances.ValidateAsync(userId, ToUpdate(request), cancellationToken))
         {
-            throw new McpException($"Route {routeId} cannot take a trip from this user.");
+            case RouteInstanceSaveStatus.AlreadyImported:
+                throw new McpException($"Check-in {request.TraewellingStatusId} has already been imported as a trip.");
+            case RouteInstanceSaveStatus.RouteNotFound:
+                throw new McpException($"Route {routeId} cannot take a trip from this user.");
         }
 
         warnings.AddRange(await DuplicateWarningsAsync(userId, request, dutch, cancellationToken));
+        if (checkIn != null && !EndsMatch(route.From, route.To, checkIn))
+        {
+            warnings.Add($"The check-in runs {checkIn.Transport?.Origin?.Name} → {checkIn.Transport?.Destination?.Name}, and the route's ends are {route.From} – {route.To}. Check it is the right route (the names can differ for the same station).");
+        }
         var proposals = await ProposeStationsAsync(userId, request, cancellationToken);
         request.ProposedStations = proposals.Select(p => p.StationId).ToList();
 
@@ -199,17 +259,31 @@ public class AddTripChange(
         Add("scheduled_end", McpLookups.LocalTime(scheduledEnd));
         Add("properties", cleanProperties.Count == 0 ? null : string.Join("; ", cleanProperties.Select(p => p.Value != null ? $"{p.Key}: {p.Value}" : $"{p.Key}: {(p.Bool == true ? "yes" : "no")}")));
         Add("also_on_maps", ownMaps.Count == 0 ? null : string.Join(", ", ownMaps.Select(m => m.Name)));
+        Add("imports_check_in", checkIn == null ? null
+            : $"{request.TraewellingStatusId}: {checkIn.Transport?.LineName} {checkIn.Transport?.Origin?.Name} → {checkIn.Transport?.Destination?.Name} (it leaves the Träwelling inbox)");
 
         var times = start.HasValue ? $", {start:HH:mm}" + (end.HasValue ? $"–{end:HH:mm}" : "") : "";
         var preview = new ChangePreview
         {
-            Summary = $"Add a trip on {routeName} on {McpLookups.Day(day)}{times}.",
+            Summary = (checkIn == null ? "Add a trip" : "Import Träwelling check-in " + request.TraewellingStatusId + " as a trip") +
+                $" on {routeName} on {McpLookups.Day(day)}{times}.",
             Diff = diff,
             Warnings = warnings.Count > 0 ? warnings : null,
             StationVisits = proposals.Count > 0 ? proposals : null,
-            Undo = UndoNote
+            StationVisitsNote = proposals.Count > 0 ? null
+                : "Nothing to propose: the stations at the route's ends are already marked got on/off from this date or earlier, or are no railway stations.",
+            Undo = checkIn == null ? UndoNote : UndoNote + " Undoing an import puts the check-in back in the Träwelling inbox."
         };
         return (request, preview);
+    }
+
+    /// <summary>Whether a check-in's two stations match a route's two ends by name, either way round.</summary>
+    private static bool EndsMatch(string? from, string? to, TrawellingTripDto checkIn)
+    {
+        var origin = checkIn.Transport?.Origin?.Name;
+        var destination = checkIn.Transport?.Destination?.Name;
+        bool Same(string? a, string? b) => !string.IsNullOrWhiteSpace(a) && !string.IsNullOrWhiteSpace(b) && TripTools.SameStationName(a, b);
+        return (Same(from, origin) && Same(to, destination)) || (Same(from, destination) && Same(to, origin));
     }
 
     /// <summary>The day and the clock times of a ride, as typed: checked, and with what is odd about them added to the warnings.</summary>
@@ -273,7 +347,7 @@ public class AddTripChange(
     }
 
     /// <summary>The things that usually mean this ride is already in OVDB, or about to be.</summary>
-    private async Task<List<string>> DuplicateWarningsAsync(int userId, AddTripRequest request, bool dutch, CancellationToken cancellationToken)
+    public async Task<List<string>> DuplicateWarningsAsync(int userId, AddTripRequest request, bool dutch, CancellationToken cancellationToken)
     {
         var warnings = new List<string>();
         var nextDay = request.Date.AddDays(1);
@@ -306,16 +380,34 @@ public class AddTripChange(
         }
 
         // Stored departures are UTC and the trip's date is a local day, so look a little either side.
-        var from = request.Date.AddHours(-14);
-        var until = nextDay.AddHours(14);
-        var waiting = await dbContext.TrawellingInboxStatuses.AsNoTracking()
-            .CountAsync(s => s.UserId == userId && s.State == TrawellingInboxState.Pending && s.DepartureAt >= from && s.DepartureAt < until, cancellationToken);
-        if (waiting > 0)
+        var (waiting, _, _) = await traewelling.GetStoredCheckInsAsync(userId, request.Date.AddHours(-14), nextDay.AddHours(14), McpLookups.MaxRows, cancellationToken);
+        var thatDay = waiting
+            .Where(t => t.Id != request.TraewellingStatusId)
+            .Where(t => (t.Transport?.Origin?.DepartureReal ?? t.Transport?.Origin?.DepartureScheduled)?.Date == request.Date)
+            .ToList();
+        if (thatDay.Count > 0)
         {
-            warnings.Add(
-                $"{(waiting == 1 ? "A Träwelling check-in" : waiting + " Träwelling check-ins")} from around this day " +
-                $"{(waiting == 1 ? "is" : "are")} waiting in the inbox (traewelling_inbox lists them). If this is the same ride, importing the check-in " +
-                "in the app is better than adding a trip by hand: it brings the real times.");
+            DateTime? Departs(TrawellingTripDto t) => t.Transport?.Origin?.DepartureReal ?? t.Transport?.Origin?.DepartureScheduled;
+            // A check-in leaving within half an hour of this ride is very likely the same one.
+            var close = request.Start is { } start
+                ? thatDay.Where(t => Departs(t) is { } at && Math.Abs((at - start).TotalMinutes) <= 30).ToList()
+                : [];
+            string Describe(TrawellingTripDto t) =>
+                $"{t.Id}: {t.Transport?.LineName} {t.Transport?.Origin?.Name} → {t.Transport?.Destination?.Name} at {Departs(t):HH:mm}";
+            if (close.Count > 0)
+            {
+                warnings.Add(
+                    $"A Träwelling check-in at nearly the same time is waiting in the inbox — {string.Join("; ", close.Select(Describe))}. " +
+                    "If it is this ride, import it instead: prepare_add_trip with traewelling_status_id, which brings its exact times and takes it out of the inbox.");
+            }
+            else if (request.TraewellingStatusId == null)
+            {
+                // Other legs of the day, most likely: worth a line, not a list. Left out when importing
+                // one of them, where the rest are simply the day's other check-ins.
+                warnings.Add(
+                    $"{thatDay.Count} other Träwelling check-in(s) from this day are waiting in the inbox, none at this time. " +
+                    $"traewelling_inbox with date {McpLookups.Day(request.Date)} lists them.");
+            }
         }
         return warnings;
     }
@@ -381,14 +473,27 @@ public class AddTripChange(
             throw new McpException("One of the maps this trip was to go on no longer exists. Prepare the change again.");
         }
 
+        // The inbox row goes when the trip is saved; kept here so an undo can put it back.
+        InboxRowSnapshot? checkIn = null;
+        if (TraewellingStatusKey.Parse(request.TraewellingStatusId) is { IsEmpty: false } key)
+        {
+            var stored = await traewelling.GetStoredCheckInAsync(userId, key, cancellationToken)
+                ?? throw new McpException($"Check-in {request.TraewellingStatusId} is no longer waiting in the Träwelling inbox (imported or ignored since?). Nothing was added.");
+            checkIn = InboxRowSnapshot.Of(stored.Row);
+        }
+
         var saved = await routeInstances.SaveAsync(userId, update, cancellationToken);
+        if (saved.Status == RouteInstanceSaveStatus.AlreadyImported)
+        {
+            throw new McpException($"Check-in {request.TraewellingStatusId} has been imported as a trip since. Nothing was added.");
+        }
         if (saved.Status != RouteInstanceSaveStatus.Saved || saved.Instance == null)
         {
             throw new McpException($"Route {request.RouteId} is no longer one of the user's routes. Nothing was added.");
         }
         var tripId = saved.Instance.RouteInstanceId;
 
-        var result = new AddTripResult { TripId = tripId, TripSnapshot = await SnapshotAsync(tripId, cancellationToken) ?? "" };
+        var result = new AddTripResult { TripId = tripId, TripSnapshot = await SnapshotAsync(tripId, cancellationToken) ?? "", CheckIn = checkIn };
         if (markStations.Count > 0)
         {
             var stationIds = markStations.Keys.ToList();
@@ -435,7 +540,7 @@ public class AddTripChange(
     {
         var result = Read<AddTripResult>(resultJson);
         await UndoAsync(userId, result, cancellationToken);
-        return $"Trip {result.TripId} was deleted.{VisitsPutBack(result)}";
+        return $"Trip {result.TripId} was deleted.{VisitsPutBack(result)}" + (result.CheckIn != null ? " The check-in is back in the Träwelling inbox." : "");
     }
 
     public static string VisitsPutBack(AddTripResult result) =>
@@ -517,6 +622,28 @@ public class AddTripChange(
             }
         }
         await routeInstances.DeleteAsync(userId, result.TripId, cancellationToken);
+
+        // An undone import goes back to waiting in the inbox, as it was before.
+        if (result.CheckIn is { } row)
+        {
+            var key = new TraewellingStatusKey(row.TrawellingStatusId, row.TrawellingStatusUuid);
+            if (!await dbContext.TrawellingInboxStatuses.Where(s => s.UserId == userId).WhereStatus(key).AnyAsync(cancellationToken))
+            {
+                dbContext.TrawellingInboxStatuses.Add(new TrawellingInboxStatus
+                {
+                    UserId = userId,
+                    TrawellingStatusId = row.TrawellingStatusId,
+                    TrawellingStatusUuid = row.TrawellingStatusUuid,
+                    PayloadJson = row.PayloadJson,
+                    State = TrawellingInboxState.Pending,
+                    Source = row.Source,
+                    DepartureAt = row.DepartureAt,
+                    ReceivedAt = row.ReceivedAt,
+                    LastEventAt = row.LastEventAt
+                });
+                await dbContext.SaveChangesAsync(cancellationToken);
+            }
+        }
     }
 
     /// <summary>A trip id only if that trip is still the user's: a visit's date survives its trip, the link does not.</summary>
@@ -530,6 +657,7 @@ public class AddTripChange(
 
     public static RouteInstanceUpdate ToUpdate(AddTripRequest request) => new()
     {
+        TraewellingStatusId = request.TraewellingStatusId,
         RouteId = request.RouteId,
         Date = request.Date,
         StartTime = request.Start,

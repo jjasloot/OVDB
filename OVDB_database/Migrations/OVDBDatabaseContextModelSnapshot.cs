@@ -135,6 +135,9 @@ namespace OVDB_database.Migrations
                     b.Property<bool>("CanWrite")
                         .HasColumnType("tinyint(1)");
 
+                    b.Property<bool>("ConfirmInClient")
+                        .HasColumnType("tinyint(1)");
+
                     b.Property<DateTime>("CreatedAt")
                         .HasColumnType("datetime(6)");
 

@@ -58,7 +58,7 @@ public class McpChangeTests
         Assert.Equal("Arnhem – Oberhausen (route 4)", prepared.Details["route"]);
         Assert.Equal("2026-01-10T10:31", prepared.Details["start"]);
         Assert.Equal("Materieel: ICE 3; Raamplaats: yes", prepared.Details["properties"]);
-        Assert.Equal("2026-11-29T12:15Z", prepared.ExpiresAtUtc);
+        Assert.Equal("2026-11-29T12:30Z", prepared.ExpiresAtUtc);
         Assert.Contains("ask", prepared.Next);
         Assert.Contains("7 days", prepared.Undo);
     }
@@ -67,21 +67,13 @@ public class McpChangeTests
     public async Task ARideThatLooksAlreadyRecordedIsWarnedAbout()
     {
         var rig = await SetUpAsync();
-        rig.Context.TrawellingInboxStatuses.Add(new TrawellingInboxStatus
-        {
-            UserId = Me, TrawellingStatusId = 333, PayloadJson = "{}", State = TrawellingInboxState.Pending,
-            DepartureAt = new DateTime(2025, 5, 3, 7, 30, 0), ReceivedAt = DateTime.UtcNow, LastEventAt = DateTime.UtcNow
-        });
-        await rig.Context.SaveChangesAsync();
-
-        // The same route already has a trip that day; another route has an imported trip at that hour;
-        // and a check-in from that day is still waiting in the inbox.
+        // The same route already has a trip that day; another route has an imported trip at that hour.
+        // (Check-ins waiting in the inbox: McpCheckInImportTests.)
         var sameRoute = await PrepareAsync(rig, ZutphenWinterswijk, "2025-05-03", "12:00", "12:40");
         var sameTime = await PrepareAsync(rig, UtrechtArnhem, "2025-05-03", "09:55", "10:10");
         var quietDay = await PrepareAsync(rig, UtrechtArnhem, "2022-02-02", "09:55", "10:10");
 
         Assert.Contains(sameRoute.Warnings, w => w.Contains("already has a trip on 2025-05-03 (trip 4 at 10:31)"));
-        Assert.Contains(sameRoute.Warnings, w => w.Contains("Träwelling check-in") && w.Contains("waiting in the inbox"));
         Assert.Contains(sameTime.Warnings, w => w.Contains("Trip 3 on Arnhem – Zutphen (09:51–10:20, imported from Träwelling)"));
         // Trip 1 on the same route that day is the "already has a trip" case, not the "same time" one.
         Assert.DoesNotContain(sameTime.Warnings, w => w.Contains("Trip 1 on"));
@@ -175,7 +167,7 @@ public class McpChangeTests
         Assert.Equal(visitsBefore, await rig.Context.StationVisits.CountAsync());
         Assert.Null(applied.StationsMarked);
         Assert.Equal("https://ovdb.example/admin/routes/instances/4", applied.Link);
-        Assert.Contains("not asked", applied.Confirmation);
+        Assert.Contains("yes in the chat", applied.Confirmation);
         Assert.Equal("2026-12-06T12:00Z", applied.UndoUntilUtc);
 
         var stored = await rig.Context.McpChanges.SingleAsync();
@@ -195,7 +187,7 @@ public class McpChangeTests
         var again = await Assert.ThrowsAsync<McpException>(() => ApplyAsync(rig, first.ChangeId));
         var theirs = await Assert.ThrowsAsync<McpException>(() => ApplyAsync(rig, late.ChangeId, user: Someone));
         var nonsense = await Assert.ThrowsAsync<McpException>(() => ApplyAsync(rig, "not-an-id"));
-        rig.Clock.Now += TimeSpan.FromMinutes(16);
+        rig.Clock.Now += TimeSpan.FromMinutes(31);
         var expired = await Assert.ThrowsAsync<McpException>(() => ApplyAsync(rig, late.ChangeId));
 
         Assert.Contains("already applied", again.Message);
@@ -352,7 +344,7 @@ public class McpChangeTests
         await ApplyAsync(rig, applied.ChangeId);
         rig.Clock.Now += TimeSpan.FromMinutes(1);
         var waiting = await PrepareAsync(rig, date: "2026-01-12");
-        rig.Clock.Now += TimeSpan.FromMinutes(14);
+        rig.Clock.Now += TimeSpan.FromMinutes(29);
         await PrepareAsync(rig, date: "2026-01-13");
         rig.Clock.Now += TimeSpan.FromMinutes(2);
 
@@ -453,6 +445,16 @@ internal sealed record ChangeRig(ChangeTools Tools, OVDBDatabaseContext Context,
             new([0x89, 0x50, 0x4E, 0x47], 800, 400, [], request.Stations.Count);
     }
 
+    /// <summary>The real service over the stored inbox, with an API client that fails the test if it is touched.</summary>
+    public static TrawellingService Traewelling(OVDBDatabaseContext context) => new(
+        new Mock<ITraewellingApiClient>(MockBehavior.Strict).Object,
+        new TraewellingTripMapper(new TimezoneService(), Microsoft.Extensions.Logging.Abstractions.NullLogger<TraewellingTripMapper>.Instance),
+        new TimezoneService(),
+        context,
+        Microsoft.Extensions.Logging.Abstractions.NullLogger<TrawellingService>.Instance,
+        new Microsoft.Extensions.Caching.Memory.MemoryCache(new Microsoft.Extensions.Caching.Memory.MemoryCacheOptions()),
+        new Mock<Microsoft.AspNetCore.SignalR.IHubContext<OV_DB.Hubs.TraewellingHub>>().Object);
+
     public static async Task<ChangeRig> SetUpAsync()
     {
         var context = await SeedAsync();
@@ -463,7 +465,7 @@ internal sealed record ChangeRig(ChangeTools Tools, OVDBDatabaseContext Context,
         var overpass = OsmTestData.Overpass();
         var reader = new OsmLineReader(OsmTestData.Service(overpass, clock), matcher);
         var changes = new McpChangeService(context, clock);
-        var addTrip = new AddTripChange(context, new RouteInstanceService(context, timezone), new StationVisitService(context, timezone), matcher, lookups);
+        var addTrip = new AddTripChange(context, new RouteInstanceService(context, timezone), new StationVisitService(context, timezone), matcher, Traewelling(context), lookups);
         var importRoute = new ImportRouteChange(context, reader, new RouteImportService(context, Mock.Of<IRouteRegionsService>()), addTrip, lookups);
         var diagrams = new OV_DB.Mcp.Rendering.DiagramDataService(context, new TripQueryService(context, matcher, new MatcherWarmupQueue()), matcher, new MatcherWarmupQueue(), reader);
         return new ChangeRig(new ChangeTools(changes, addTrip, importRoute, diagrams, new BlankPicture(), lookups), context, clock, overpass);
@@ -669,5 +671,114 @@ public class McpImportRouteTests
         Assert.Null(applied.TripId);
         Assert.Equal($"Route {applied.RouteId} was deleted.", undone.Message);
         Assert.Equal(6, await rig.Context.Routes.CountAsync());
+    }
+}
+
+/// <summary>Importing a Träwelling check-in through prepare_add_trip, as the app's own import does.</summary>
+public class McpCheckInImportTests
+{
+    private const string CheckIn = """
+        {
+            "id": 777001,
+            "uuid": "6c1b8a52-1f0e-4a4e-9c34-111111111111",
+            "body": "",
+            "createdAt": "2026-08-01T10:00:00+02:00",
+            "checkin": {
+                "category": "nationalExpress",
+                "number": "ICE 121",
+                "lineName": "ICE 121",
+                "distance": 95000,
+                "duration": 68,
+                "operator": { "id": 1, "name": "DB Fernverkehr AG" },
+                "origin": {
+                    "station": { "id": 1, "name": "Arnhem Centraal", "latitude": 51.985, "longitude": 5.899 },
+                    "departurePlanned": "2026-08-01T10:05:00+02:00",
+                    "departureReal": "2026-08-01T10:12:00+02:00"
+                },
+                "destination": {
+                    "station": { "id": 2, "name": "Oberhausen Hbf", "latitude": 51.474, "longitude": 6.852 },
+                    "arrivalPlanned": "2026-08-01T11:13:00+02:00",
+                    "arrivalReal": "2026-08-01T11:20:00+02:00"
+                }
+            }
+        }
+        """;
+
+    private static async Task<Rig> SetUpWithCheckInAsync()
+    {
+        var rig = await ChangeRig.SetUpAsync();
+        rig.Context.TrawellingInboxStatuses.Add(new TrawellingInboxStatus
+        {
+            UserId = Me, TrawellingStatusId = 777001, TrawellingStatusUuid = "6c1b8a52-1f0e-4a4e-9c34-111111111111",
+            PayloadJson = CheckIn, State = TrawellingInboxState.Pending,
+            DepartureAt = new DateTime(2026, 8, 1, 8, 12, 0), ReceivedAt = new DateTime(2026, 8, 1, 8, 20, 0), LastEventAt = new DateTime(2026, 8, 1, 8, 20, 0)
+        });
+        await rig.Context.SaveChangesAsync();
+        return rig;
+    }
+
+    [Fact]
+    public async Task AHandAddedRideNamesTheCheckInThatIsProbablyTheSame()
+    {
+        var rig = await SetUpWithCheckInAsync();
+
+        var prepared = await rig.Tools.PrepareAddTrip(As(Me), ArnhemOberhausen, "2026-08-01", "10:10", "11:20");
+
+        Assert.Contains(prepared.Warnings, w => w.Contains("at nearly the same time") && w.Contains("6c1b8a52-1f0e-4a4e-9c34-111111111111") && w.Contains("Arnhem Centraal → Oberhausen Hbf at 10:12"));
+        Assert.Contains(prepared.Warnings, w => w.Contains("traewelling_status_id"));
+    }
+
+    [Fact]
+    public async Task ACheckInIsImportedWithItsOwnTimes_AndLeavesTheInbox()
+    {
+        var rig = await SetUpWithCheckInAsync();
+
+        var prepared = await rig.Tools.PrepareAddTrip(As(Me), ArnhemOberhausen, traewelling_status_id: "777001");
+        var applied = await rig.Tools.ApplyChange(As(Me), null, null, prepared.ChangeId);
+
+        Assert.StartsWith("Import Träwelling check-in 6c1b8a52-1f0e-4a4e-9c34-111111111111 as a trip", prepared.Summary);
+        Assert.Equal("2026-08-01T10:12", prepared.Details["start"]);
+        Assert.Equal("2026-08-01T10:05", prepared.Details["scheduled_start"]);
+        Assert.Equal("2026-08-01T11:20", prepared.Details["end"]);
+        Assert.DoesNotContain(prepared.Warnings ?? [], w => w.Contains("at nearly the same time"));
+        var trip = await rig.Context.RouteInstances.AsNoTracking().SingleAsync(ri => ri.RouteInstanceId == applied.TripId);
+        Assert.Equal("6c1b8a52-1f0e-4a4e-9c34-111111111111", trip.TrawellingStatusUuid);
+        Assert.Equal(777001, trip.TrawellingStatusId);
+        Assert.False(await rig.Context.TrawellingInboxStatuses.AnyAsync());
+
+        var again = await Assert.ThrowsAsync<ModelContextProtocol.McpException>(() => rig.Tools.PrepareAddTrip(As(Me), ArnhemOberhausen, traewelling_status_id: "777001"));
+        Assert.Contains("not waiting in the Träwelling inbox", again.Message);
+    }
+
+    [Fact]
+    public async Task UndoingAnImportPutsTheCheckInBackInTheInbox()
+    {
+        var rig = await SetUpWithCheckInAsync();
+        var prepared = await rig.Tools.PrepareAddTrip(As(Me), ArnhemOberhausen, traewelling_status_id: "6c1b8a52-1f0e-4a4e-9c34-111111111111");
+        var applied = await rig.Tools.ApplyChange(As(Me), null, null, prepared.ChangeId);
+
+        var undone = await rig.Tools.UndoChange(As(Me), prepared.ChangeId);
+
+        Assert.Contains("back in the Träwelling inbox", undone.Message);
+        Assert.False(await rig.Context.RouteInstances.AnyAsync(ri => ri.RouteInstanceId == applied.TripId));
+        var row = await rig.Context.TrawellingInboxStatuses.AsNoTracking().SingleAsync();
+        Assert.Equal(777001, row.TrawellingStatusId);
+        Assert.Equal(TrawellingInboxState.Pending, row.State);
+        Assert.Equal(CheckIn, row.PayloadJson);
+    }
+
+    [Fact]
+    public async Task AnImportedRouteWithARideIsCheckedAgainstTheDay()
+    {
+        var rig = await ChangeRig.SetUpAsync();
+
+        // Trip 1 runs Utrecht–Arnhem 09:02–09:38 on 2025-05-03; a ride on the new route at 09:10 overlaps it.
+        var raw = await rig.Tools.PrepareImportRoute(As(Me), OsmTestData.Relation, Train, OsmTestData.ZutphenStop, OsmTestData.WinterswijkStop,
+            then_add_trip: new TripInput { Date = "2025-05-03", StartTime = "09:10", EndTime = "09:30" });
+        var prepared = System.Text.Json.JsonSerializer.Deserialize<PreparedChange>(raw.Content.OfType<TextContentBlock>().Single().Text, McpSetup.JsonOptions);
+
+        Assert.Contains(prepared.Warnings, w => w.StartsWith("Trip 1 on Utrecht – Arnhem (09:02–09:38"));
+        // OVDB's own station names in the stop list.
+        Assert.Contains("Lichtenvoorde-Groenlo", prepared.Details["stops"]);
     }
 }

@@ -294,6 +294,21 @@ public class McpTokensControllerTests
     }
 
     [Fact]
+    public async Task AskingInTheAppIsChosenPerToken_AndOnlyMeansSomethingWithWriteAccess()
+    {
+        var (controller, context) = await SetUpAsync();
+
+        await controller.Create(new() { Name = "asks", CanWrite = true, ConfirmInClient = true }, default);
+        await controller.Create(new() { Name = "chat", CanWrite = true }, default);
+        await controller.Create(new() { Name = "reads", ConfirmInClient = true }, default);
+
+        Assert.True(context.McpTokens.Single(t => t.Name == "asks").ConfirmInClient);
+        Assert.False(context.McpTokens.Single(t => t.Name == "chat").ConfirmInClient);
+        // Without write access there is nothing to confirm.
+        Assert.False(context.McpTokens.Single(t => t.Name == "reads").ConfirmInClient);
+    }
+
+    [Fact]
     public async Task ABadNameIsABadRequestWithTheReason()
     {
         var (controller, _) = await SetUpAsync();

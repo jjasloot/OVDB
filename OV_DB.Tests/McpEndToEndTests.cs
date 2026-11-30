@@ -61,6 +61,12 @@ public class McpEndToEndTests
                     services.AddSingleton<IFontLoader, FontLoader>();
                     services.AddScoped<IStationVisitService, StationVisitService>();
                     services.AddSingleton(Moq.Mock.Of<ITimezoneService>());
+                    // The stored Träwelling inbox; the API client is never called by the MCP tools.
+                    services.AddMemoryCache();
+                    services.AddSingleton(Moq.Mock.Of<ITraewellingApiClient>());
+                    services.AddSingleton(Moq.Mock.Of<Microsoft.AspNetCore.SignalR.IHubContext<OV_DB.Hubs.TraewellingHub>>());
+                    services.AddScoped<TraewellingTripMapper>();
+                    services.AddScoped<ITrawellingService, TrawellingService>();
                     // As in Startup: the app's JWT scheme is the default, the MCP scheme sits beside it.
                     services.AddAuthentication(options =>
                     {
@@ -95,10 +101,10 @@ public class McpEndToEndTests
         return host;
     }
 
-    private static async Task<string> TokenAsync(IHost host, int userId = McpTestData.Me, bool canWrite = false)
+    private static async Task<string> TokenAsync(IHost host, int userId = McpTestData.Me, bool canWrite = false, bool confirmInClient = false)
     {
         using var scope = host.Services.CreateScope();
-        var (_, token) = await scope.ServiceProvider.GetRequiredService<IMcpTokenService>().CreateAsync(userId, "test", canWrite);
+        var (_, token) = await scope.ServiceProvider.GetRequiredService<IMcpTokenService>().CreateAsync(userId, "test", canWrite, default, confirmInClient);
         return token;
     }
 
@@ -289,6 +295,37 @@ public class McpEndToEndTests
         Assert.Equal(10, context.RouteInstances.Count());
     }
 
+    [Fact]
+    public async Task WithoutConfirmInTheApp_AClientThatAnnouncesQuestionsIsNotAsked()
+    {
+        // Some apps announce that they can ask the user and then decline every question unseen.
+        // A token that did not ask for it must save on the user's yes in the chat.
+        using var host = await StartAsync();
+        var asked = 0;
+        await using var client = await ConnectAsync(host, await TokenAsync(host, canWrite: true), new McpClientOptions
+        {
+            Handlers = new McpClientHandlers
+            {
+                ElicitationHandler = (_, _) =>
+                {
+                    asked++;
+                    return ValueTask.FromResult(new ElicitResult { Action = "decline" });
+                }
+            }
+        });
+
+        var prepared = await client.CallToolAsync("prepare_add_trip", new Dictionary<string, object>
+        {
+            ["route_id"] = McpTestData.ArnhemOberhausen, ["date"] = "2025-06-20", ["start_time"] = "10:31", ["end_time"] = "11:15"
+        });
+        var changeId = System.Text.Json.JsonDocument.Parse(Text(prepared)).RootElement.GetProperty("change_id").GetString();
+        var applied = await client.CallToolAsync("apply_change", new Dictionary<string, object> { ["change_id"] = changeId });
+
+        Assert.Equal(0, asked);
+        Assert.Contains("\"status\":\"applied\"", Text(applied));
+        Assert.Contains("yes in the chat", Text(applied));
+    }
+
     [Theory]
     [InlineData("accept")]
     [InlineData("decline")]
@@ -296,7 +333,7 @@ public class McpEndToEndTests
     {
         using var host = await StartAsync();
         var asked = new List<string>();
-        await using var client = await ConnectAsync(host, await TokenAsync(host, canWrite: true), new McpClientOptions
+        await using var client = await ConnectAsync(host, await TokenAsync(host, canWrite: true, confirmInClient: true), new McpClientOptions
         {
             Handlers = new McpClientHandlers
             {
@@ -324,7 +361,7 @@ public class McpEndToEndTests
         if (answer == "accept")
         {
             Assert.Contains("\"status\":\"applied\"", Text(applied));
-            Assert.Contains("confirmed by the user in the client", Text(applied));
+            Assert.Contains("confirmed by the user in their app", Text(applied));
             Assert.Equal(10, trips);
         }
         else

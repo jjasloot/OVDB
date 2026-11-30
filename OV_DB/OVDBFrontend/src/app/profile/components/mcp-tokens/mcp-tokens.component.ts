@@ -107,6 +107,8 @@ export class McpTokensComponent implements OnInit, OnDestroy {
   });
   /** Off unless ticked: only a token made with it can change anything. */
   canWriteControl = new FormControl(false, { nonNullable: true });
+  /** Only with write access; off by default, since some apps decline such questions unseen. */
+  confirmInClientControl = new FormControl({ value: false, disabled: true }, { nonNullable: true });
 
   /** The name as a signal, so the counter and the create button follow it under OnPush. */
   nameValue = toSignal(this.nameControl.valueChanges, { initialValue: this.nameControl.value });
@@ -115,6 +117,17 @@ export class McpTokensComponent implements OnInit, OnDestroy {
     const name = this.nameValue().trim();
     return !this.creating() && !this.limitReached() && name.length > 0 && name.length <= MAX_NAME_LENGTH;
   });
+
+  constructor() {
+    this.canWriteControl.valueChanges.pipe(takeUntilDestroyed()).subscribe((canWrite) => {
+      if (canWrite) {
+        this.confirmInClientControl.enable();
+      } else {
+        this.confirmInClientControl.reset();
+        this.confirmInClientControl.disable();
+      }
+    });
+  }
 
   ngOnInit(): void {
     this.apiService.getFeatures()
@@ -169,7 +182,11 @@ export class McpTokensComponent implements OnInit, OnDestroy {
     }
 
     this.creating.set(true);
-    this.apiService.createMcpToken({ name: this.nameControl.value.trim(), canWrite: this.canWriteControl.value })
+    this.apiService.createMcpToken({
+      name: this.nameControl.value.trim(),
+      canWrite: this.canWriteControl.value,
+      confirmInClient: this.canWriteControl.value && this.confirmInClientControl.value
+    })
       .pipe(takeUntilDestroyed(this.destroyRef))
       .subscribe({
         next: (created) => {
@@ -179,6 +196,7 @@ export class McpTokensComponent implements OnInit, OnDestroy {
             name: created.name,
             prefix: created.prefix,
             canWrite: created.canWrite,
+            confirmInClient: created.confirmInClient,
             createdAt: created.createdAt,
             lastUsedAt: created.lastUsedAt
           }]);

@@ -30,6 +30,8 @@ public sealed class TripFilter
     public bool? TrainOnly { get; set; }
     [Description("Operator ids (from resolve, kind 'operator').")]
     public int[]? Operators { get; set; }
+    [Description("Leave out trips run by any of these operators (ids from resolve): e.g. joint services, or heritage lines that swamp a ranking.")]
+    public int[]? ExcludeOperators { get; set; }
     [Description("Region ids (from resolve, kind 'region'): trips whose route lies at least partly in one of them. A country includes its provinces.")]
     public int[]? Regions { get; set; }
     [Description("'any' (default): in at least one of the regions. 'all': in every one of them — e.g. trips that crossed from Germany into Czechia.")]
@@ -68,6 +70,8 @@ public sealed class TripPropertyFilter
     public string Key { get; set; } = "";
     [Description("Value to match (case-insensitive); 'true'/'false' for a yes/no property. Leave out to match any trip that has the key.")]
     public string? Value { get; set; }
+    [Description("true: trips that do NOT have this property at all (e.g. the ones still missing a train type). Value is then ignored.")]
+    public bool? Missing { get; set; }
 }
 
 /// <summary>One trip, as narrow as the questions need. No geometry: a route's line can be megabytes.</summary>
@@ -208,6 +212,11 @@ public class TripQueryService(OVDBDatabaseContext dbContext, IStationTripMatcher
             query = query.Where(ri => ri.Route.Operators.Any(o => operators.Contains(o.Id)));
             applied["operators"] = operators;
         }
+        if (filter.ExcludeOperators is { Length: > 0 } excluded)
+        {
+            query = query.Where(ri => !ri.Route.Operators.Any(o => excluded.Contains(o.Id)));
+            applied["exclude_operators"] = excluded;
+        }
         if (filter.Regions is { Length: > 0 } regions)
         {
             // A route carries every level it crosses (country, province, sub-region), so a country's
@@ -242,7 +251,11 @@ public class TripQueryService(OVDBDatabaseContext dbContext, IStationTripMatcher
                 throw new McpException("A property filter needs a key. get_profile lists the property keys in use.");
             }
             var key = property.Key;
-            if (property.Value == null)
+            if (property.Missing == true)
+            {
+                query = query.Where(ri => !ri.RouteInstanceProperties.Any(p => p.Key == key));
+            }
+            else if (property.Value == null)
             {
                 query = query.Where(ri => ri.RouteInstanceProperties.Any(p => p.Key == key));
             }
@@ -260,7 +273,7 @@ public class TripQueryService(OVDBDatabaseContext dbContext, IStationTripMatcher
         }
         if (filter.Properties is { Length: > 0 })
         {
-            applied["properties"] = filter.Properties.Select(p => p.Value == null ? p.Key : $"{p.Key}={p.Value}").ToList();
+            applied["properties"] = filter.Properties.Select(p => p.Missing == true ? $"{p.Key} not set" : p.Value == null ? p.Key : $"{p.Key}={p.Value}").ToList();
         }
         switch (filter.Source?.Trim().ToLowerInvariant())
         {

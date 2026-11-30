@@ -45,6 +45,9 @@
             <span class="scope-badge" [class.scope-write]="token.canWrite">
               {{ (token.canWrite ? 'PROFILE.MCP_READ_WRITE' : 'PROFILE.MCP_READ_ONLY') | translate }}
             </span>
+            @if (token.confirmInClient) {
+            <span class="scope-badge">{{ 'PROFILE.MCP_CONFIRMS_IN_CLIENT' | translate }}</span>
+            }
           </div>
           <div class="token-meta">
             <code class="token-prefix">{{ token.prefix }}…</code>
@@ -110,6 +113,10 @@
         {{ 'PROFILE.MCP_ALLOW_WRITE' | translate }}
       </mat-checkbox>
       <p class="write-hint">{{ 'PROFILE.MCP_ALLOW_WRITE_HINT' | translate }}</p>
+      <mat-checkbox [formControl]="confirmInClientControl" class="write-checkbox confirm-checkbox">
+        {{ 'PROFILE.MCP_CONFIRM_IN_CLIENT' | translate }}
+      </mat-checkbox>
+      <p class="write-hint confirm-hint">{{ 'PROFILE.MCP_CONFIRM_IN_CLIENT_HINT' | translate }}</p>
       }
     </div>
 

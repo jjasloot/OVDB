@@ -697,6 +697,9 @@
     "MCP_DISMISS": "Done, I have saved it",
     "MCP_ALLOW_WRITE": "Allow this assistant to make changes",
     "MCP_ALLOW_WRITE_HINT": "With this, the assistant can add trips and mark stations for you. It shows you each change first and saves it only when you agree; every change is listed below and can be undone for 7 days.",
+    "MCP_CONFIRM_IN_CLIENT": "Also ask me in my AI app before each change is saved",
+    "MCP_CONFIRM_IN_CLIENT_HINT": "Only for apps that can show such a question. Some apps can't, and then decline it unseen, so nothing can be saved; leave this off for those. Without it, the assistant asks you in the chat.",
+    "MCP_CONFIRMS_IN_CLIENT": "asks in the app",
     "MCP_CHANGES_TITLE": "Changes made by assistants",
     "MCP_CHANGES_EXPLANATION": "Everything an assistant prepared or saved through the MCP server, newest first. To undo a saved change, ask the assistant, or correct it yourself in OVDB.",
     "MCP_CHANGE_STATUS": {

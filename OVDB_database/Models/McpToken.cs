@@ -30,6 +30,12 @@ namespace OVDB_database.Models
         public string Prefix { get; set; }
         /// <summary>Read-only unless set: only then may the token use tools that change data.</summary>
         public bool CanWrite { get; set; }
+        /// <summary>
+        /// With write access: also have the user's AI app ask them before each change is saved, where
+        /// the app can show such a question. Off by default, because some apps announce that they can
+        /// and then decline every question unseen, which makes saving impossible.
+        /// </summary>
+        public bool ConfirmInClient { get; set; }
         public DateTime CreatedAt { get; set; }
         /// <summary>Updated at most once every few minutes, not on every call.</summary>
         public DateTime? LastUsedAt { get; set; }

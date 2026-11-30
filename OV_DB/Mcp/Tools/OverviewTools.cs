@@ -387,7 +387,9 @@ public class OverviewTools(OVDBDatabaseContext dbContext, TripQueryService trips
     {
         var regions = await lookups.RegionsAsync(cancellationToken);
         var matching = regions.All
-            .Where(r => text == null ? r.ParentId == null : NameMatch.Contains(r.Name, text) || NameMatch.Contains(r.NameNL, text))
+            // Its English and Dutch names, and its own ("Danmark", "Schweiz"), as OpenStreetMap has it.
+            .Where(r => text == null ? r.ParentId == null
+                : NameMatch.Contains(r.Name, text) || NameMatch.Contains(r.NameNL, text) || NameMatch.Contains(r.OriginalName, text))
             .OrderBy(r => r.ParentId == null ? 0 : 1)
             .ThenBy(r => McpLookups.Pick(dutch, r.Name, r.NameNL).Length)
             .ThenBy(r => McpLookups.Pick(dutch, r.Name, r.NameNL), StringComparer.OrdinalIgnoreCase)

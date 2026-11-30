@@ -5,6 +5,8 @@ export interface McpToken {
   /** The first characters of the token, to recognise it by; the token itself is never listed. */
   prefix: string;
   canWrite: boolean;
+  /** With write access: the user's AI app also asks before each change is saved. */
+  confirmInClient: boolean;
   createdAt: string;
   lastUsedAt: string | null;
 }
@@ -12,6 +14,7 @@ export interface McpToken {
 export interface CreateMcpToken {
   name: string;
   canWrite: boolean;
+  confirmInClient: boolean;
 }
 
 /** The answer to creating a token: the only time the server sends the token itself. */

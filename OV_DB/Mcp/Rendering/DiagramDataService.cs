@@ -93,7 +93,8 @@ public class DiagramDataService(OVDBDatabaseContext dbContext, TripQueryService 
         var legend = lines
             .GroupBy(l => (l.TypeId, l.Colour))
             .OrderByDescending(g => g.Count())
-            .Take(6)
+            // Every type drawn gets its row, a short ferry included; past ten the legend is a list.
+            .Take(10)
             .Select(g => new DiagramLegendEntry(g.First().TypeId == null ? "no type" : McpLookups.Pick(dutch, g.First().TypeName, g.First().TypeNameNL), g.Key.Colour))
             .ToList();
         AddStationLegend(legend, stations);
@@ -157,6 +158,7 @@ public class DiagramDataService(OVDBDatabaseContext dbContext, TripQueryService 
         var diagramLines = new List<DiagramLine>();
         var drawnLegs = new List<LineString>();
         var stretches = new Dictionary<(int, int), int>();
+        var labelledLegs = new List<(LineString Line, int Index)>();
         JourneyNode? arrivedAt = null;
         for (var i = 0; i < legs.Count; i++)
         {
@@ -170,9 +172,14 @@ public class DiagramDataService(OVDBDatabaseContext dbContext, TripQueryService 
             drawnLegs.Add(line.Line);
             // Legs between the same two places share one number label: "3·8·9" on the stretch
             // ridden three times says it, where three numbers on a short stretch have no room.
+            // The same stretch: the same two places, or each leg running along the other for most of
+            // its length (ends a few hundred metres apart still make one stretch).
             var stretch = (Math.Min(nodes.IndexOf(first), nodes.IndexOf(last)), Math.Max(nodes.IndexOf(first), nodes.IndexOf(last)));
             string? number = (ordered.IndexOf(leg) + 1).ToString(CultureInfo.InvariantCulture);
-            if (stretches.TryGetValue(stretch, out var labelled))
+            var labelled = stretches.TryGetValue(stretch, out var byEnds) ? byEnds
+                : labelledLegs.FindIndex(earlier => SameTrack(line.Line, earlier.Line) && SameTrack(earlier.Line, line.Line)) is >= 0 and var byTrack ? labelledLegs[byTrack].Index
+                : -1;
+            if (labelled >= 0)
             {
                 diagramLines[labelled] = diagramLines[labelled] with { Badge = diagramLines[labelled].Badge + "·" + number };
                 number = null;
@@ -180,6 +187,7 @@ public class DiagramDataService(OVDBDatabaseContext dbContext, TripQueryService 
             else
             {
                 stretches[stretch] = diagramLines.Count;
+                labelledLegs.Add((line.Line, diagramLines.Count));
             }
             diagramLines.Add(new DiagramLine(Points(line.Line), line.Colour, Badge: number, Offset: offset));
 

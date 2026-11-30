@@ -20,7 +20,7 @@ namespace OV_DB.Mcp.Changes;
 public class McpChangeService(OVDBDatabaseContext dbContext, TimeProvider timeProvider)
 {
     /// <summary>A preview is a statement about the data as it was; after this long it is prepared again.</summary>
-    public static readonly TimeSpan PrepareLifetime = TimeSpan.FromMinutes(15);
+    public static readonly TimeSpan PrepareLifetime = TimeSpan.FromMinutes(30);
     /// <summary>How long an applied change can be undone through the server.</summary>
     public static readonly TimeSpan UndoWindow = TimeSpan.FromDays(7);
 

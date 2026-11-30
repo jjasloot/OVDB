@@ -67,7 +67,7 @@ public class McpLookups(OVDBDatabaseContext dbContext, IOptions<McpOptions> opti
         }
         // Without Geometry: the polygons are megabytes and nothing here draws them.
         var rows = await dbContext.Regions.AsNoTracking()
-            .Select(r => new RegionIndex.Entry(r.Id, r.Name, r.NameNL, r.ParentRegionId, r.FlagEmoji, r.IsoCode))
+            .Select(r => new RegionIndex.Entry(r.Id, r.Name, r.NameNL, r.ParentRegionId, r.FlagEmoji, r.IsoCode, r.OriginalName))
             .ToListAsync(cancellationToken);
         return _regions = new RegionIndex(rows);
     }
@@ -103,7 +103,7 @@ public static class VisitLevels
 /// <summary>The region hierarchy: countries at the top, up to two levels below.</summary>
 public sealed class RegionIndex
 {
-    public sealed record Entry(int Id, string Name, string NameNL, int? ParentId, string? Flag, string? IsoCode);
+    public sealed record Entry(int Id, string Name, string NameNL, int? ParentId, string? Flag, string? IsoCode, string? OriginalName = null);
 
     private readonly Dictionary<int, Entry> _byId;
 

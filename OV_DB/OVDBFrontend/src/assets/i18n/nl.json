@@ -695,6 +695,9 @@
     "MCP_DISMISS": "Klaar, ik heb het bewaard",
     "MCP_ALLOW_WRITE": "Deze assistent mag wijzigingen maken",
     "MCP_ALLOW_WRITE_HINT": "Hiermee kan de assistent ritten toevoegen en stations voor je markeren. Elke wijziging krijg je eerst te zien en wordt pas opgeslagen als je akkoord gaat; alle wijzigingen staan hieronder en zijn 7 dagen ongedaan te maken.",
+    "MCP_CONFIRM_IN_CLIENT": "Vraag het mij ook in mijn AI-app voordat een wijziging wordt opgeslagen",
+    "MCP_CONFIRM_IN_CLIENT_HINT": "Alleen voor apps die zo'n vraag kunnen tonen. Sommige apps kunnen dat niet en wijzen de vraag dan ongezien af, waardoor niets kan worden opgeslagen; laat het voor die apps uit. Zonder deze optie vraagt de assistent het je in de chat.",
+    "MCP_CONFIRMS_IN_CLIENT": "vraagt in de app",
     "MCP_CHANGES_TITLE": "Wijzigingen door assistenten",
     "MCP_CHANGES_EXPLANATION": "Alles wat een assistent via de MCP-server heeft voorbereid of opgeslagen, nieuwste eerst. Om een opgeslagen wijziging ongedaan te maken vraag je het de assistent, of pas je het zelf aan in OVDB.",
     "MCP_CHANGE_STATUS": {

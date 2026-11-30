@@ -206,8 +206,17 @@ cannot do this, `apply_change` proceeds as a normal call — the model-mediated 
 the audit log and undo are the safety net there. Whether Claude Code and Claude Desktop answer
 these requests today is to be tested in rollout step 4, not assumed.
 
-Built as described: `apply_change` throws `InputRequiredException` with one elicitation (the
-summary, the details, every warning, "Save this to OVDB?", no fields) when
+**Asking in the app is the token's choice, off by default.** The second test (2026-11-30) found
+that Claude's desktop app declares elicitation but declines every question it cannot show in
+that kind of session, unseen: with the server always asking, nothing could be saved, and the
+decline read as the user's "no". So a write token has `ConfirmInClient` (a checkbox under "allow
+changes" when creating it, migration `AddMcpTokenConfirmInClient`); only then does the server
+ask. Without it, the model's confirmation in the chat is the confirmation, as for a client
+without elicitation, and the result says which happened. A decline is worded as "declined, or the
+app could not show the question".
+
+Built as described for such a token: `apply_change` throws `InputRequiredException` with one
+elicitation (the summary, the details, every warning, "Save this to OVDB?", no fields) when
 `McpServer.IsMrtrSupported` and the client declares elicitation; on the retried call only an
 explicit accept applies, and decline or cancel returns `not_applied` with nothing saved. The
 result says which it was ("confirmed by the user in the client" / "not asked by the server").
@@ -349,7 +358,8 @@ that is no OVDB station — OVDB only has railway stations). Input for `prepare_
 
 ### Träwelling
 
-**`traewelling_inbox(kind, limit?)`** — `kind` is `unimported` or `conflicts`, from
+**`traewelling_inbox(kind, limit?, date?)`** — `kind` is `unimported` or `conflicts` (`date` narrows
+`unimported` to the check-ins departing that day, local), from
 `TrawellingService`. It reads what OVDB has **stored** and never contacts Träwelling: the app's
 own list sweeps the API when stale and refetches rows it cannot parse, and a tool must not act
 on the user's Träwelling account as a side effect of a question. So the result carries
@@ -361,12 +371,21 @@ nothing about the user's travel. The inbox has no route suggestions to pass on.)
 
 All return a pending change (§6). Write scope required.
 
-**`prepare_add_trip(route_id, date, start_time?, end_time?, scheduled_start_time?,
-scheduled_end_time?, properties?, extra_maps?)`** — a trip on an existing route (one that is on
+**`prepare_add_trip(route_id, date?, start_time?, end_time?, scheduled_start_time?,
+scheduled_end_time?, properties?, extra_maps?, traewelling_status_id?)`** — a trip on an existing route (one that is on
 the user's maps; `extra_maps` are the user's own). **Built.** Times are clock-face times at the
 station: `HH:mm` on the trip's date (an arrival before the departure is the next day, and the
 preview says so) or `YYYY-MM-DDTHH:mm`. Saved through `RouteInstanceService`, the same path as
 `PUT api/routes/instances`. Undo deletes the trip, and reverts any station visits it marked.
+- With `traewelling_status_id` it **imports a check-in** from the stored inbox onto that route,
+  as the app's import does: the date and times come from the check-in unless given, the trip is
+  linked to the status, and the inbox row goes. The row is kept in the change's result, so undo
+  puts the check-in back in the inbox. (This covers the `import` part of the Träwelling action
+  below; `ignore`, `apply_times`, `reimport` and `dismiss` are still to come.)
+- Warnings name the check-ins: one departing within 30 minutes of the ride is named as probably
+  the same, with the advice to import it instead; others that day are counted in one line. A
+  ride also warns about any timed trip of the day it overlaps, on any route; an import with
+  `then_add_trip` gets the same checks. A preview with no station proposals says why.
 
 **Station visits, always confirmed.** The preview proposes the stations at the route's two
 ends (`VisitEvidence.RouteEndpoint`) as *got on/off*, each with its effect: `new`, or
@@ -605,7 +624,7 @@ Usable early, risky last: nothing existing is touched until step 4.
    `prepare_import_route` with its picture, `apply_change`, `undo_change`, `list_changes`), the
    confirmation request, and the change log on the profile page; with tests, and tried over
    HTTP against the seeded MariaDB — the import with a real line from the real Overpass.
-   **Still to build:** `prepare_traewelling_action`. It acts on check-ins from a live Träwelling
+   **Still to build:** the rest of `prepare_traewelling_action` (`ignore`, `apply_times`, `reimport`, `dismiss`; importing a check-in is `prepare_add_trip` with `traewelling_status_id`). It acts on check-ins from a live Träwelling
    account, which the local setup cannot exercise (background services off, no real token), so
    it is better built with that account at hand. **Still to test:** the confirmation request in
    Claude Code and Claude Desktop.

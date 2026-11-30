@@ -182,6 +182,44 @@ public class McpQueryFeedbackTests
     }
 
     [Fact]
+    public async Task GroupsCanBeCutToTheOnesThatHappenedMoreThanOnce()
+    {
+        var context = await SeedAsync();
+        var tools = await TripToolsAsync(context);
+
+        var result = await tools.QueryTrips(As(Me), null, "route", null, null, null, null, null, null, min_count: 2);
+
+        Assert.Equal(5, result.TotalGroups);
+        Assert.All(result.Groups, g => Assert.True(g.Count >= 2));
+        Assert.Equal(3, result.Groups.Count);
+    }
+
+    [Fact]
+    public async Task TripsWithoutATagAndWithoutAnOperatorCanBeFound()
+    {
+        var untagged = await QueryAsync(new TripFilter { Properties = [new TripPropertyFilter { Key = "Materieel", Missing = true }] });
+        var notDb = await QueryAsync(new TripFilter { ExcludeOperators = [3] });
+
+        Assert.Equal(6, untagged.Trips.Count);
+        Assert.DoesNotContain(untagged.Trips, t => t.TripId is 1 or 3);
+        Assert.DoesNotContain(notDb.Trips, t => t.TripId == 6);
+        Assert.Equal(7, notDb.Trips.Count);
+    }
+
+    [Fact]
+    public async Task ACountryIsFoundByItsOwnName()
+    {
+        var context = await SeedAsync();
+        (await context.Regions.SingleAsync(r => r.Id == Germany)).OriginalName = "Deutschland";
+        await context.SaveChangesAsync();
+        var tools = await OverviewToolsAsync(context);
+
+        var result = await tools.Resolve(As(Me), "region", "Deutschland");
+
+        Assert.Equal(Germany, Assert.Single(result.Matches).Id);
+    }
+
+    [Fact]
     public async Task HoursInGroupsAreNotRoundedAway()
     {
         var result = await QueryAsync(new TripFilter { Routes = [ZutphenWinterswijk] }, "year");

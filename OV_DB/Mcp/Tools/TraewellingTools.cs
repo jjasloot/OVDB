@@ -30,11 +30,13 @@ public class TraewellingTools(OVDBDatabaseContext dbContext, ITrawellingService 
         "What is waiting in the user's Träwelling inbox in OVDB. kind 'unimported': check-ins OVDB knows about that are not " +
         "trips yet (newest first) — a journey the user asks about may be here rather than in query_trips. kind 'conflicts': " +
         "imported trips whose check-in was edited or deleted on Träwelling afterwards. This reads what OVDB has stored; it " +
-        "does not contact Träwelling, so it is as fresh as 'last_sync_utc'. Importing and resolving is done in the app.")]
+        "does not contact Träwelling, so it is as fresh as 'last_sync_utc'. With 'date', only the check-ins departing that " +
+        "day. To import an unimported check-in, prepare_add_trip with its status_id and the route it was ridden on.")]
     public async Task<TraewellingInboxResult> TraewellingInbox(
         ClaimsPrincipal? user,
         [Description("'unimported' or 'conflicts'.")] string kind,
         [Description("Most items to return. Default 20, at most 100.")] int? limit = null,
+        [Description("kind 'unimported' only: just the check-ins departing on this day (local date at the station), YYYY-MM-DD.")] string? date = null,
         CancellationToken cancellationToken = default)
     {
         var userId = lookups.Begin(user);
@@ -62,16 +64,29 @@ public class TraewellingTools(OVDBDatabaseContext dbContext, ITrawellingService 
             var anyStored = await dbContext.TrawellingInboxStatuses.AsNoTracking().AnyAsync(s => s.UserId == userId, cancellationToken);
             if (!anyStored)
             {
-                result.Note = "Träwelling is not connected for this user, and OVDB holds no check-ins from it. The user can connect it on their profile page (link).";
+                result.Note = "Träwelling is not connected for this user, and OVDB holds no check-ins from it. The user can connect it on their profile page: see link.";
                 return result;
             }
-            result.Note = "Träwelling is not connected for this user right now (it can be connected on the profile page, link), so nothing new arrives. Below is what OVDB stored while it was.";
+            result.Note = "Träwelling is not connected for this user right now, so nothing new arrives; it can be connected on the profile page (see link). Below is what OVDB stored while it was.";
         }
         result.LastSyncUtc = account.TrawellingLastSweepAt?.ToString("yyyy-MM-dd'T'HH:mm'Z'", CultureInfo.InvariantCulture);
 
         if (normalised == Unimported)
         {
-            var (stored, total, unreadable) = await traewelling.GetStoredInboxAsync(userId, max, cancellationToken);
+            List<Models.TrawellingTripDto> stored;
+            int total, unreadable;
+            if (TripQueryService.ParseDay(date, "date") is { } day)
+            {
+                // Stored departures are UTC and the day is local: a generous window, then the local date.
+                (stored, _, unreadable) = await traewelling.GetStoredCheckInsAsync(userId, day.AddHours(-14), day.AddDays(1).AddHours(14), McpLookups.MaxRows, cancellationToken);
+                stored = stored.Where(t => (t.Transport?.Origin?.DepartureReal ?? t.Transport?.Origin?.DepartureScheduled)?.Date == day).ToList();
+                total = stored.Count;
+                stored = stored.Take(max).ToList();
+            }
+            else
+            {
+                (stored, total, unreadable) = await traewelling.GetStoredInboxAsync(userId, max, cancellationToken);
+            }
             result.Total = total;
             result.Unimported = stored.Select(CheckIn).ToList();
             result.Returned = result.Unimported.Count;
@@ -94,7 +109,7 @@ public class TraewellingTools(OVDBDatabaseContext dbContext, ITrawellingService 
         return result;
     }
 
-    private static InboxCheckIn CheckIn(TrawellingTripDto trip)
+    public static InboxCheckIn CheckIn(TrawellingTripDto trip)
     {
         var transport = trip.Transport;
         var departure = transport?.Origin?.DepartureReal ?? transport?.Origin?.DepartureScheduled;

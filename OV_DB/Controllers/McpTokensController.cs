@@ -41,7 +41,8 @@ public class McpTokensController(IMcpTokenService tokenService, IFeatureService 
         try
         {
             // Read-only unless asked for: only a token made with write access sees the tools that change data.
-            var (info, token) = await tokenService.CreateAsync(User.GetUserId(), request?.Name, canWrite: request?.CanWrite == true, cancellationToken);
+            var (info, token) = await tokenService.CreateAsync(User.GetUserId(), request?.Name, canWrite: request?.CanWrite == true, cancellationToken,
+                confirmInClient: request?.ConfirmInClient == true);
             var created = new CreatedMcpTokenDTO { Token = token };
             McpTokenDTO.Fill(created, info);
             return Ok(created);
@@ -90,6 +91,7 @@ public class McpTokensController(IMcpTokenService tokenService, IFeatureService 
     {
         public string Name { get; set; }
         public bool CanWrite { get; set; }
+        public bool ConfirmInClient { get; set; }
     }
 
     public class McpTokenDTO
@@ -98,6 +100,7 @@ public class McpTokensController(IMcpTokenService tokenService, IFeatureService 
         public string Name { get; set; }
         public string Prefix { get; set; }
         public bool CanWrite { get; set; }
+        public bool ConfirmInClient { get; set; }
         public DateTime CreatedAt { get; set; }
         public DateTime? LastUsedAt { get; set; }
 
@@ -109,6 +112,7 @@ public class McpTokensController(IMcpTokenService tokenService, IFeatureService 
             dto.Name = info.Name;
             dto.Prefix = info.Prefix;
             dto.CanWrite = info.CanWrite;
+            dto.ConfirmInClient = info.ConfirmInClient;
             // Stored as UTC, but read back without a kind: say so, or the browser takes it for local time.
             dto.CreatedAt = DateTime.SpecifyKind(info.CreatedAt, DateTimeKind.Utc);
             dto.LastUsedAt = info.LastUsedAt is { } used ? DateTime.SpecifyKind(used, DateTimeKind.Utc) : null;

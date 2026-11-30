@@ -222,10 +222,16 @@ public class RouteInstanceService(OVDBDatabaseContext dbContext, ITimezoneServic
             // rather than with whatever the caller does next (fetching station suggestions,
             // which can be abandoned): skipping this would leave an imported trip sitting in
             // the inbox pretending it still needs importing.
-            await dbContext.TrawellingInboxStatuses
+            // Loaded and removed rather than deleted in bulk: one row, and it works on every provider.
+            var rows = await dbContext.TrawellingInboxStatuses
                 .Where(s => s.UserId == userId)
                 .WhereStatus(statusKey)
-                .ExecuteDeleteAsync(cancellationToken);
+                .ToListAsync(cancellationToken);
+            if (rows.Count > 0)
+            {
+                dbContext.TrawellingInboxStatuses.RemoveRange(rows);
+                await dbContext.SaveChangesAsync(cancellationToken);
+            }
         }
 
         return new RouteInstanceSaveResult(RouteInstanceSaveStatus.Saved, savedInstance, statusKey, statusPayload);

@@ -152,6 +152,13 @@ public class ImportRouteChange(
 
         var proposals = tripRequest == null ? [] : await ProposeStationsAsync(userId, stops, tripRequest.Date, cancellationToken);
         request.ProposedStations = proposals.Select(p => new ProposedVisit { StationId = p.StationId, Level = p.Level }).ToList();
+        if (tripRequest != null)
+        {
+            // The ride itself against the day: another trip at that time, a check-in waiting.
+            warnings.AddRange(await addTrip.DuplicateWarningsAsync(userId, tripRequest, dutch, cancellationToken));
+        }
+        // OVDB's own station names where a stop is one: "Lichtenvoorde-Groenlo", not "Lievelde, Lichtenvoorde-Groenlo".
+        var stopStations = await osmLines.MatchAsync(stops, cancellationToken);
 
         var diff = new Dictionary<string, string>();
         void Add(string key, string? value)
@@ -167,7 +174,7 @@ public class ImportRouteChange(
         Add("line_number", line.Ref);
         Add("operator", line.Operator);
         Add("length_km", McpLookups.Km(km.Value).ToString(CultureInfo.InvariantCulture));
-        Add("stops", string.Join(" – ", stops.Select(OsmLineReader.StopName)));
+        Add("stops", string.Join(" – ", stops.Select((stop, i) => stopStations[i]?.StationName ?? OsmLineReader.StopName(stop))));
         Add("type", McpLookups.Pick(dutch, type.Name, type.NameNL));
         Add("on_maps", string.Join(", ", onMaps.Select(m => m.Name)));
         Add("source", $"https://www.openstreetmap.org/relation/{osmRelationId}" + (request.OsmDate == null ? "" : $" as of {request.OsmDate}"));
@@ -188,6 +195,9 @@ public class ImportRouteChange(
             Diff = diff,
             Warnings = warnings.Count > 0 ? warnings : null,
             StationVisits = proposals.Count > 0 ? proposals : null,
+            StationVisitsNote = proposals.Count > 0 ? null
+                : tripRequest == null ? "No station visits without a ride: a visit is dated from a trip. Add then_add_trip to have them proposed."
+                : "Nothing to propose: the section's stations are already marked at that level from this date or earlier, or are no railway stations.",
             Undo = "Can be undone for 7 days: the trip (if one was added) and the route are deleted and any station visit that was marked is put back. " +
                    "Undo refuses once the route has been edited or has another trip on it."
         };

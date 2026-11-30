@@ -56,6 +56,18 @@ namespace OV_DB.Services
         Task<(List<TrawellingTripDto> Trips, int Total, int Unreadable)> GetStoredInboxAsync(int userId, int limit, System.Threading.CancellationToken cancellationToken = default);
 
         /// <summary>
+        /// The same, for check-ins departing within a window (UTC; either end open). Reads what
+        /// OVDB stored and never calls Träwelling.
+        /// </summary>
+        Task<(List<TrawellingTripDto> Trips, int Total, int Unreadable)> GetStoredCheckInsAsync(int userId, DateTime? departureFromUtc, DateTime? departureUntilUtc, int limit, System.Threading.CancellationToken cancellationToken = default);
+
+        /// <summary>
+        /// One pending check-in from the stored inbox, with its row as stored; null when it is not
+        /// there (never received, already imported, ignored, or unreadable). Never calls Träwelling.
+        /// </summary>
+        Task<(TrawellingTripDto Trip, TrawellingInboxStatus Row)?> GetStoredCheckInAsync(int userId, TraewellingStatusKey key, System.Threading.CancellationToken cancellationToken = default);
+
+        /// <summary>
         /// Reconcile the local inbox with the Träwelling statuses API: adds unknown statuses
         /// as pending, removes pending rows that were deleted upstream.
         /// </summary>

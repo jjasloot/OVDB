@@ -12,14 +12,14 @@ using System.Threading.Tasks;
 namespace OV_DB.Mcp;
 
 /// <summary>A token as its owner sees it in a list: everything but the secret.</summary>
-public sealed record McpTokenInfo(int Id, string Name, string Prefix, bool CanWrite, DateTime CreatedAt, DateTime? LastUsedAt);
+public sealed record McpTokenInfo(int Id, string Name, string Prefix, bool CanWrite, DateTime CreatedAt, DateTime? LastUsedAt, bool ConfirmInClient = false);
 
 public interface IMcpTokenService
 {
     Task<IReadOnlyList<McpTokenInfo>> ListAsync(int userId, CancellationToken cancellationToken = default);
     /// <summary>Creates a token and returns it with its secret — the only time the secret exists outside the caller.</summary>
     /// <exception cref="ArgumentException">The name is unusable, or the user already has the maximum number of tokens.</exception>
-    Task<(McpTokenInfo Info, string Token)> CreateAsync(int userId, string name, bool canWrite, CancellationToken cancellationToken = default);
+    Task<(McpTokenInfo Info, string Token)> CreateAsync(int userId, string name, bool canWrite, CancellationToken cancellationToken = default, bool confirmInClient = false);
     Task<bool> RevokeAsync(int userId, int tokenId, CancellationToken cancellationToken = default);
     /// <summary>The token row for a presented secret, or null when it is unknown or revoked.</summary>
     Task<McpToken> ValidateAsync(string token, CancellationToken cancellationToken = default);
@@ -47,11 +47,11 @@ public class McpTokenService(OVDBDatabaseContext dbContext, TimeProvider timePro
         return await dbContext.McpTokens.AsNoTracking()
             .Where(t => t.UserId == userId && t.RevokedAt == null)
             .OrderByDescending(t => t.CreatedAt)
-            .Select(t => new McpTokenInfo(t.Id, t.Name, t.Prefix, t.CanWrite, t.CreatedAt, t.LastUsedAt))
+            .Select(t => new McpTokenInfo(t.Id, t.Name, t.Prefix, t.CanWrite, t.CreatedAt, t.LastUsedAt, t.ConfirmInClient))
             .ToListAsync(cancellationToken);
     }
 
-    public async Task<(McpTokenInfo Info, string Token)> CreateAsync(int userId, string name, bool canWrite, CancellationToken cancellationToken = default)
+    public async Task<(McpTokenInfo Info, string Token)> CreateAsync(int userId, string name, bool canWrite, CancellationToken cancellationToken = default, bool confirmInClient = false)
     {
         name = name?.Trim();
         if (string.IsNullOrEmpty(name))
@@ -77,12 +77,14 @@ public class McpTokenService(OVDBDatabaseContext dbContext, TimeProvider timePro
             TokenHash = Hash(token),
             Prefix = TokenPrefix + secret[..VisibleCharacters],
             CanWrite = canWrite,
+            // Asking in the app only means something for a token that can change data.
+            ConfirmInClient = canWrite && confirmInClient,
             CreatedAt = timeProvider.GetUtcNow().UtcDateTime
         };
         dbContext.McpTokens.Add(row);
         await dbContext.SaveChangesAsync(cancellationToken);
 
-        return (new McpTokenInfo(row.Id, row.Name, row.Prefix, row.CanWrite, row.CreatedAt, row.LastUsedAt), token);
+        return (new McpTokenInfo(row.Id, row.Name, row.Prefix, row.CanWrite, row.CreatedAt, row.LastUsedAt, row.ConfirmInClient), token);
     }
 
     public async Task<bool> RevokeAsync(int userId, int tokenId, CancellationToken cancellationToken = default)

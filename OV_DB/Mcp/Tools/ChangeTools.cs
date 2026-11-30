@@ -45,22 +45,30 @@ public class ChangeTools(
         "Träwelling inbox) and station_visits — the stations at the route's two ends that could be marked visited. " +
         "Show all of that to the user and ask; only when they agree call apply_change. Times are clock times as the station " +
         "clock showed them (HH:mm, on the trip's date), no time zone. The route must exist: find it with resolve (kind " +
-        "'route'). A line the user has never ridden cannot be added here yet — it has to be imported in the app first.")]
+        "'route'); a line the user has never ridden goes through prepare_import_route instead. To import a Träwelling " +
+        "check-in from the inbox, give its traewelling_status_id (from traewelling_inbox) and the route it was ridden on: " +
+        "the date and times then come from the check-in, and it leaves the inbox as when imported in the app.")]
     public async Task<PreparedChange> PrepareAddTrip(
         ClaimsPrincipal? user,
         [Description("The route ridden: an id from resolve (kind 'route') or query_trips.")] int route_id,
-        [Description("The day of the ride, YYYY-MM-DD.")] string date,
+        [Description("The day of the ride, YYYY-MM-DD. May be left out with traewelling_status_id.")] string? date = null,
         [Description("Actual departure, HH:mm as the station clock showed it (or YYYY-MM-DDTHH:mm).")] string? start_time = null,
         [Description("Actual arrival, HH:mm. An arrival before the departure is taken as the next day.")] string? end_time = null,
         [Description("Departure according to the timetable, HH:mm — only when known; delays are measured against it.")] string? scheduled_start_time = null,
         [Description("Arrival according to the timetable, HH:mm.")] string? scheduled_end_time = null,
         [Description("Properties (tags) for this trip: a key with a text value or a bool. Use keys the user already has (resolve, kind 'property').")] TripPropertyInput[]? properties = null,
         [Description("Maps of the user's to put this trip on in addition to the maps its route is on (ids from get_profile). Rarely needed.")] int[]? extra_maps = null,
+        [Description("Import this Träwelling check-in (a status_id from traewelling_inbox) as the trip: its date and times are used unless given here.")] string? traewelling_status_id = null,
         CancellationToken cancellationToken = default)
     {
         var userId = lookups.Begin(user);
+        if (string.IsNullOrWhiteSpace(date) && string.IsNullOrWhiteSpace(traewelling_status_id))
+        {
+            throw new McpException("A trip needs a date (YYYY-MM-DD), or a traewelling_status_id to take it from.");
+        }
         var (request, preview) = await addTrip.PrepareAsync(
-            userId, route_id, date, start_time, end_time, scheduled_start_time, scheduled_end_time, properties, extra_maps, changes.Now.Date, cancellationToken);
+            userId, route_id, date, start_time, end_time, scheduled_start_time, scheduled_end_time, properties, extra_maps, changes.Now.Date, cancellationToken,
+            traewelling_status_id);
         var change = await changes.StoreAsync(userId, TokenId(user), AddTripChange.KindName, request, preview, cancellationToken);
         return Prepared(change, preview);
     }
@@ -74,6 +82,7 @@ public class ChangeTools(
             Details = preview.Diff,
             Warnings = preview.Warnings,
             StationVisits = preview.StationVisits,
+            StationVisitsNote = preview.StationVisitsNote,
             Undo = preview.Undo,
             ExpiresAtUtc = McpChangeService.Utc(change.ExpiresAt),
             Next = AfterPrepare
@@ -129,9 +138,11 @@ public class ChangeTools(
     [Authorize(Policy = McpTokenAuthenticationHandler.WritePolicy)]
     [Description(
         "Saves a change that a prepare_ tool returned. Call it ONLY after the user has seen that change's summary and " +
-        "warnings and said yes — never straight after preparing. For station visits the default is to mark none: pass " +
-        "station_visits 'all', or station_ids with exactly the stations the user agreed to (from the preview's " +
-        "station_visits). A change can be applied once, within 15 minutes of preparing it. It can be undone with undo_change.")]
+        "warnings and said yes in the chat — never straight after preparing. If the user chose so for this token, the user's " +
+        "app also asks them to confirm before anything is saved; the result says whether that happened. For station visits " +
+        "the default is to mark none: pass station_visits 'all', or station_ids with exactly the stations the user agreed to " +
+        "(from the preview's station_visits). A change can be applied once, within 30 minutes of preparing it. It can be " +
+        "undone with undo_change.")]
     public async Task<AppliedChange> ApplyChange(
         ClaimsPrincipal? user,
         McpServer? server,
@@ -150,8 +161,11 @@ public class ChangeTools(
 
         // The model was told to ask first, but a tool call proves nothing about what the user saw.
         // Where the client can put a question to the user itself, the answer comes from them.
+        // Only for a token whose user asked for it: some apps announce that they can put a question
+        // to the user and then decline every one unseen, which would make saving impossible.
+        var askInClient = user?.HasClaim(McpTokenAuthenticationHandler.ConfirmInClientClaim, "true") == true;
         var confirmation = ChangeConfirmation.Decide(
-            server is { IsMrtrSupported: true, ClientCapabilities.Elicitation: not null },
+            askInClient && server is { IsMrtrSupported: true, ClientCapabilities.Elicitation: not null },
             context?.Params?.InputResponses);
         if (confirmation == Confirmation.Ask)
         {
@@ -165,7 +179,10 @@ public class ChangeTools(
             {
                 ChangeId = change.Id.ToString(),
                 Status = "not_applied",
-                Message = "The user declined. Nothing was saved; the change stays prepared until it expires."
+                Message = "Not confirmed: the user declined the confirmation question in their app, or the app could not show it " +
+                    "(some apps decline such questions unseen). Nothing was saved; the change stays prepared until it expires. " +
+                    "If the user did not see a question, their app cannot show one: they can make a token without 'confirm in my app' " +
+                    "on their profile page."
             };
         }
 
@@ -194,7 +211,8 @@ public class ChangeTools(
         output.ChangeId = change.Id.ToString();
         output.Status = "applied";
         output.Message = Done(preview.Summary);
-        output.Confirmation = confirmation == Confirmation.Confirmed ? "confirmed by the user in the client" : "not asked by the server: this client cannot be asked";
+        output.Confirmation = confirmation == Confirmation.Confirmed ? "confirmed by the user in their app"
+            : askInClient ? "not asked by the server: this app cannot show questions" : "on the user's yes in the chat (this token does not ask in the app)";
         output.UndoUntilUtc = McpChangeService.Utc(changes.UndoUntil(change));
         return output;
     }
@@ -287,7 +305,7 @@ public class ChangeTools(
             case "prepared":
                 return;
             case "expired":
-                throw new McpException("This change was prepared more than 15 minutes ago and has expired: the data may have moved on. Prepare it again and show the user the new preview.");
+                throw new McpException("This change was prepared more than 30 minutes ago and has expired: the data may have moved on. Prepare it again and show the user the new preview.");
             case "applied":
                 throw new McpException($"This change was already applied ({McpChangeService.Utc(change.AppliedAt)}). Applying it again would add the same thing twice.");
             case "undone":
@@ -408,6 +426,8 @@ public sealed class PreparedChange
     public List<string>? Warnings { get; set; }
     /// <summary>Stations that could be marked visited with this trip. None is marked unless apply_change is told to.</summary>
     public List<StationProposal>? StationVisits { get; set; }
+    /// <summary>Why no station is proposed, when none is.</summary>
+    public string? StationVisitsNote { get; set; }
     public string Undo { get; set; } = "";
     public string ExpiresAtUtc { get; set; } = "";
     /// <summary>What the image that came with this result shows, or why there is none.</summary>
