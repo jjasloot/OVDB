@@ -386,8 +386,8 @@ public class McpEndToEndTests
         Assert.Equal(["find_incomplete_data", "new_stations_near", "triage_traewelling_inbox", "year_in_review"], prompts.Select(p => p.Name).Order());
         Assert.True(prompts.Single(p => p.Name == "new_stations_near").ProtocolPrompt.Arguments.Single(a => a.Name == "place").Required);
         var reviewText = Assert.IsType<TextContentBlock>(Assert.Single(review.Messages).Content).Text;
-        Assert.Contains("from 2025-01-01 to 2025-12-31", reviewText);
-        Assert.Contains("for 2024 to compare", reviewText);
+        Assert.Contains("from 2024-01-01 to 2025-12-31", reviewText);
+        Assert.Contains("'month' (limit 12)", reviewText);
         var nearText = Assert.IsType<TextContentBlock>(Assert.Single(near.Messages).Content).Text;
         Assert.Contains("route_type 'train'", nearText);
         Assert.Contains("OVDB has no timetables", nearText);
@@ -395,7 +395,7 @@ public class McpEndToEndTests
 
         // A tool named in a prompt that the server does not have would send the model looking for it.
         var tools = ExpectedTools.Concat(WriteTools).ToHashSet();
-        string[] parameters = ["osm_relation_id", "station_id", "station_ids", "route_id", "route_type", "group_by", "show_properties", "min_count", "stations_match", "traewelling_status_id", "speed_kmh", "arrival_delay_min", "apply_times"];
+        string[] parameters = ["osm_relation_id", "station_id", "station_ids", "route_id", "route_type", "group_by", "show_properties", "min_count", "stations_match", "traewelling_status_id", "speed_kmh", "arrival_delay_min", "apply_times", "trips_without_duration", "line_number", "last_trip", "route_types", "then_add_trip"];
         foreach (var prompt in prompts)
         {
             var arguments = prompt.Name switch

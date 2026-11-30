@@ -548,21 +548,39 @@ is the tool.
 Offered in the client's prompt picker (in Claude Code a slash command, `/mcp__ovdb__<name>`),
 each a short request that names the tools that answer it best, so the common questions take the
 short way. **Built** (`OV_DB/Mcp/Prompts/OvdbPrompts.cs`): only text, nothing read or written.
-- `year_in_review(year?)` — totals against the year before, per month, type, country and
-  operator, records, most-ridden routes, achievements, and a picture.
+- `year_in_review(year?)` — totals against the year before (in one call; hours only when both
+  years are about as complete), per month, type, country and operator, records, the most-ridden
+  lines (by line number: per route splits each line into directions and old copies),
+  achievements (latest tier only, said so), and a picture.
 - `new_stations_near(place, mode?)` — the lines around a station or town, ranked by how many of
   their stops the user has no visit at: *where*, not *when*. It was "plan a day out", reframed:
   OVDB has no timetables, so the prompt forbids times, frequencies and connections and points to
-  the operator's planner. It checks at most five lines, within the OSM lookup limit.
+  the operator's planner. It keeps one relation per line, prefers stopping services, checks at
+  most five lines (the OSM lookup limit), counts a station shared by several lines once, and when
+  nothing near is new, lists the stations where the user only stopped instead.
 - `triage_traewelling_inbox(date?)` — one table of proposals first (import onto which route,
   import a new route, ignore; per conflict apply times, re-import or dismiss), then each change
-  prepared, previewed and applied one at a time on the user's yes.
-- `find_incomplete_data` — counts the '(no type)', '(no operator)', '(no country)' and '(no start
-  time)' groups, names the routes (`sort 'key'`, `order 'desc'` puts those groups first), and
-  lists trips missing a property; fixes properties with `prepare_edit_trips`, links to the app
-  for the rest.
+  prepared, previewed and applied one at a time on the user's yes. The route is found with
+  `resolve` ('<from> => <to>'), keeping only routes with those two ends and about the check-in's
+  km — matching by stations also finds long routes that merely pass both. A new route is
+  imported without `then_add_trip` and the check-in added onto it after, so it leaves the inbox.
+- `find_incomplete_data` — counts the '(no type)', '(no operator) · <type>' and '(no country)'
+  groups (walks and bike rides apart: they have no operator by nature), shows per year where
+  times are missing, names the routes (`sort 'key'`, `order 'desc'` puts those groups first),
+  lists trips missing a property, and near-duplicate property keys. It fixes properties with
+  `prepare_edit_trips`, proposing a value only when every comparable trip agrees (a vehicle type
+  differs per ride), and links to the app for the rest.
 A prompt with no write tools behind it (a read-only token) only reports. A test checks that every
 tool a prompt names exists.
+
+**Tested 2026-11-30** by a separate session following each prompt's text with the real tools on
+the restored copy (six runs). The texts above are the result: the first versions truncated the
+year review (`limit 10` dropped November, December and a country), counted walks as missing an
+operator, let the model guess a vehicle type from a 44/7/1 split, missed part of a 23-item inbox
+(the tool's default limit is 20), and matched check-ins to routes that only pass both stations.
+Server-side ideas from that test, not built: station ids in `traewelling_inbox` rows; a warning
+in `prepare_add_trip` when the check-in's line or km differs from the route's; a
+`traewelling_status_id` in `then_add_trip`; filters for "no operator" and "no times".
 
 ## 9. Groundwork in the existing code
 
