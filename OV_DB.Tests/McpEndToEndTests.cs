@@ -31,7 +31,7 @@ public class McpEndToEndTests
          "osm_find_lines", "osm_line_stops", "line_history", "list_changes", "places_passed"];
 
     /// <summary>What a token with write access sees on top of that.</summary>
-    private static readonly string[] WriteTools = ["prepare_add_trip", "prepare_import_route", "prepare_mark_visit", "prepare_edit_trips", "apply_change", "undo_change"];
+    private static readonly string[] WriteTools = ["prepare_add_trip", "prepare_import_route", "prepare_mark_visit", "prepare_edit_trips", "prepare_traewelling_action", "apply_change", "undo_change"];
 
     private static async Task<IHost> StartAsync(bool enabled = true)
     {

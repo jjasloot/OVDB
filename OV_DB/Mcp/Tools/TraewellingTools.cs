@@ -31,7 +31,8 @@ public class TraewellingTools(OVDBDatabaseContext dbContext, ITrawellingService 
         "trips yet (newest first) — a journey the user asks about may be here rather than in query_trips. kind 'conflicts': " +
         "imported trips whose check-in was edited or deleted on Träwelling afterwards. This reads what OVDB has stored; it " +
         "does not contact Träwelling, so it is as fresh as 'last_sync_utc'. With 'date', only the check-ins departing that " +
-        "day. To import an unimported check-in, prepare_add_trip with its status_id and the route it was ridden on.")]
+        "day. To import an unimported check-in, prepare_add_trip with its status_id and the route it was ridden on; to ignore " +
+        "one, or resolve a conflict, prepare_traewelling_action.")]
     public async Task<TraewellingInboxResult> TraewellingInbox(
         ClaimsPrincipal? user,
         [Description("'unimported' or 'conflicts'.")] string kind,

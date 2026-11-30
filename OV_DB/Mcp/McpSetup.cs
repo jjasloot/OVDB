@@ -74,6 +74,7 @@ public static class McpSetup
         services.AddScoped<ImportRouteChange>();
         services.AddScoped<MarkVisitChange>();
         services.AddScoped<EditTripsChange>();
+        services.AddScoped<TraewellingActionChange>();
         services.AddScoped<OsmLineReader>();
         services.AddScoped<DiagramDataService>();
         services.AddSingleton<IDiagramRenderer, DiagramRenderer>();

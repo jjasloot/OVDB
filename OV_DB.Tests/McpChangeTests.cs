@@ -469,8 +469,9 @@ internal sealed record ChangeRig(ChangeTools Tools, OVDBDatabaseContext Context,
         var importRoute = new ImportRouteChange(context, reader, new RouteImportService(context, Mock.Of<IRouteRegionsService>()), addTrip, lookups);
         var markVisit = new MarkVisitChange(context, new StationVisitService(context, timezone), matcher, new MatcherWarmupQueue(), addTrip, lookups);
         var editTrips = new EditTripsChange(context, new RouteInstanceService(context, timezone), addTrip, lookups);
+        var traewellingAction = new TraewellingActionChange(context, Traewelling(context), addTrip, lookups);
         var diagrams = new OV_DB.Mcp.Rendering.DiagramDataService(context, new TripQueryService(context, matcher, new MatcherWarmupQueue()), matcher, new MatcherWarmupQueue(), reader);
-        return new ChangeRig(new ChangeTools(changes, addTrip, importRoute, markVisit, editTrips, diagrams, new BlankPicture(), lookups), context, clock, overpass);
+        return new ChangeRig(new ChangeTools(changes, addTrip, importRoute, markVisit, editTrips, traewellingAction, diagrams, new BlankPicture(), lookups), context, clock, overpass);
     }
 }
 

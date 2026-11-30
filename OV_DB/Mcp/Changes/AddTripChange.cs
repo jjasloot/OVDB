@@ -44,6 +44,8 @@ public sealed class InboxRowSnapshot
     public DateTime? DepartureAt { get; set; }
     public DateTime ReceivedAt { get; set; }
     public DateTime LastEventAt { get; set; }
+    /// <summary>Waiting, or a conflict. Results stored before this was kept read as waiting, which is what they were.</summary>
+    public TrawellingInboxState State { get; set; }
 
     public static InboxRowSnapshot Of(TrawellingInboxStatus row) => new()
     {
@@ -53,7 +55,22 @@ public sealed class InboxRowSnapshot
         Source = row.Source,
         DepartureAt = row.DepartureAt,
         ReceivedAt = row.ReceivedAt,
-        LastEventAt = row.LastEventAt
+        LastEventAt = row.LastEventAt,
+        State = row.State
+    };
+
+    /// <summary>The row again, as it was.</summary>
+    public TrawellingInboxStatus ToRow(int userId) => new()
+    {
+        UserId = userId,
+        TrawellingStatusId = TrawellingStatusId,
+        TrawellingStatusUuid = TrawellingStatusUuid,
+        PayloadJson = PayloadJson,
+        State = State,
+        Source = Source,
+        DepartureAt = DepartureAt,
+        ReceivedAt = ReceivedAt,
+        LastEventAt = LastEventAt
     };
 }
 
@@ -607,18 +624,7 @@ public class AddTripChange(
             var key = new TraewellingStatusKey(row.TrawellingStatusId, row.TrawellingStatusUuid);
             if (!await dbContext.TrawellingInboxStatuses.Where(s => s.UserId == userId).WhereStatus(key).AnyAsync(cancellationToken))
             {
-                dbContext.TrawellingInboxStatuses.Add(new TrawellingInboxStatus
-                {
-                    UserId = userId,
-                    TrawellingStatusId = row.TrawellingStatusId,
-                    TrawellingStatusUuid = row.TrawellingStatusUuid,
-                    PayloadJson = row.PayloadJson,
-                    State = TrawellingInboxState.Pending,
-                    Source = row.Source,
-                    DepartureAt = row.DepartureAt,
-                    ReceivedAt = row.ReceivedAt,
-                    LastEventAt = row.LastEventAt
-                });
+                dbContext.TrawellingInboxStatuses.Add(row.ToRow(userId));
                 await dbContext.SaveChangesAsync(cancellationToken);
             }
         }

@@ -92,6 +92,13 @@ namespace OV_DB.Services
         Task<List<TrawellingConflictDto>> GetConflictsAsync(User user);
 
         /// <summary>
+        /// One open conflict (changed or deleted upstream) as the conflict card shows it, with its
+        /// stored row; null when there is none or its trip is gone. Reads only — unlike
+        /// <see cref="GetConflictsAsync"/>, it clears nothing.
+        /// </summary>
+        Task<(TrawellingConflictDto Conflict, TrawellingInboxStatus Row)?> GetStoredConflictAsync(int userId, TraewellingStatusKey key, System.Threading.CancellationToken cancellationToken = default);
+
+        /// <summary>
         /// Apply the upstream time changes of a ChangedAfterImport conflict to the linked
         /// RouteInstance and resolve the conflict
         /// </summary>

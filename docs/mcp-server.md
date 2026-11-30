@@ -183,8 +183,8 @@ whole transaction rolls back.
   expired, applied or foreign change fails with a reason. (The app's database connection
   retries on failure, so the transaction runs inside EF's execution strategy and starts from a
   cleared change tracker each attempt.)
-- `undo_change(change_id)`, for 7 days. **Undo is written per kind** — there are three kinds in
-  v1, each with an obvious inverse (below) — not a generic snapshot-and-restore engine. Each
+- `undo_change(change_id)`, for 7 days. **Undo is written per kind** — each kind has an
+  obvious inverse (below) — not a generic snapshot-and-restore engine. Each
   undo first checks that what it would remove or reset is still as the change left it; if the
   user has edited it since, it refuses and says what changed. Changes that cannot be undone say
   so in their preview, before they are applied.
@@ -195,7 +195,7 @@ whole transaction rolls back.
 | --- | --- | --- | --- |
 | Add trip | creates a trip; optionally marks station visits | deletes the trip; puts each visit it touched back (removed if it was new, first date and first trip restored if it had moved them) | the trip was edited since, or a station visit was later dated from this trip in the app (the delete would silently unlink it) |
 | Import route | creates a route from OSM, on the chosen maps; optionally a trip | deletes the trip, then the route | any other trip uses the route, or the route was edited since |
-| Träwelling action | `import`, `ignore`, `apply_times`, `reimport`, `dismiss` | `import`: as "add trip"; `ignore`: removes the ignore, and the status returns at the next sweep; `apply_times`: restores the trip's previous times (the conflict notice itself does not come back) | `dismiss` and `reimport` change or remove the inbox row and are not undoable; their previews say so |
+| Träwelling action | `ignore`, `apply_times`, `reimport`, `dismiss` (importing is *add trip* with a status id) | `ignore`: lifts the ignore and puts the stored row back in the inbox; `apply_times`: the trip's previous times (and duration) back, and the conflict listed again; `reimport`: the trip linked again and the conflict listed again; `dismiss`: the conflict listed again | `apply_times`: the trip was edited since; `reimport`: the check-in was imported again (or ignored), or the trip deleted; `dismiss`: the check-in changed on Träwelling again, or its trip went; `ignore`: the ignore was lifted in the app, or the check-in imported |
 
 **Confirmation is real where the client allows it.** The model is told to show the preview and
 ask, but nothing in a plain tool call proves the user saw it: the client's own permission
@@ -391,8 +391,8 @@ preview says so) or `YYYY-MM-DDTHH:mm`. Saved through `RouteInstanceService`, th
 - With `traewelling_status_id` it **imports a check-in** from the stored inbox onto that route,
   as the app's import does: the date and times come from the check-in unless given, the trip is
   linked to the status, and the inbox row goes. The row is kept in the change's result, so undo
-  puts the check-in back in the inbox. (This covers the `import` part of the Träwelling action
-  below; `ignore`, `apply_times`, `reimport` and `dismiss` are still to come.)
+  puts the check-in back in the inbox. (This is the `import` part of the Träwelling actions;
+  the others are `prepare_traewelling_action`.)
 - Warnings name the check-ins: one departing within 30 minutes of the ride is named as probably
   the same, with the advice to import it instead; others that day are counted in one line. A
   ride also warns about any timed trip of the day it overlaps, on any route; an import with
@@ -429,10 +429,29 @@ type and the maps are set in the same change, so the route never sits half-confi
 - Undo deletes the trip (if any, with the checks of *add trip*) and then the route. It refuses
   when the route has another trip by now, or was edited since.
 
-**`prepare_traewelling_action(status_id, action, route_id?)`** — `import` (onto a route),
-`ignore`, `apply_times`, `reimport`, `dismiss`. Undo per §6; undoing an `import` deletes the
-trip — the status is then no longer imported, and the next sweep (or a resync, for an old
-status) puts it back in the inbox. The preview states what undo will and will not do.
+**`prepare_traewelling_action(status_id, action)`** — what the app's Träwelling page does with a
+check-in, other than importing it (that is `prepare_add_trip` with `traewelling_status_id`;
+`action: import` says so). **Built.** Each action calls the app's own `TrawellingService` method,
+on what OVDB stored; nothing contacts Träwelling.
+- `ignore` — a check-in waiting in the inbox (`IgnoreStatusAsync`): it leaves the inbox and is not
+  offered again. A conflict cannot be ignored; the error says which actions fit.
+- `apply_times` — a trip whose check-in was edited on Träwelling after the import
+  (`ApplyConflictTimesAsync`): the preview shows each time that moves as `old → new` (manual
+  times on Träwelling win, as in the app), refuses when nothing would move, and warns when the
+  check-in now starts or ends at another station — times leave the route as it is. Station
+  names are compared loosely there: spacing, punctuation and a shortened form ("Weilheim(Oberbay)"
+  / "Weilheim (Oberbayern)") do not count as a difference.
+- `reimport` — the trip is unlinked and the check-in goes back to the inbox (`ReimportConflictAsync`).
+  The trip is **not** deleted: the preview says to import the check-in again and have the user
+  delete the old trip in the app, or the ride counts twice. (There is no delete-trip tool.)
+- `dismiss` — the trip stays as it is (`DismissConflictAsync`): an edit is not flagged again, a
+  deletion notice goes. A check-in deleted on Träwelling can only be dismissed here; deleting its
+  trip is done in the app.
+- Apply refuses when the stored check-in changed after the preview (another delivery since): the
+  preview would no longer be what is applied.
+- Undo per §6. The stored row is kept in the change's result (`InboxRowSnapshot`, now with its
+  state), so every action can be put back, unlike the first plan that left `reimport` and
+  `dismiss` without one.
 
 **`prepare_mark_visit(station_id, level, trip_id? | date?)`** — marks a station visited without
 adding a trip (a station the user's trips start or end at with no visit record, say), through
@@ -649,10 +668,12 @@ Usable early, risky last: nothing existing is touched until step 4.
    `prepare_import_route` with its picture, `apply_change`, `undo_change`, `list_changes`), the
    confirmation request, and the change log on the profile page; with tests, and tried over
    HTTP against the seeded MariaDB — the import with a real line from the real Overpass.
-   **Still to build:** the rest of `prepare_traewelling_action` (`ignore`, `apply_times`, `reimport`, `dismiss`; importing a check-in is `prepare_add_trip` with `traewelling_status_id`). It acts on check-ins from a live Träwelling
-   account, which the local setup cannot exercise (background services off, no real token), so
-   it is better built with that account at hand. **Still to test:** the confirmation request in
-   Claude Code and Claude Desktop.
+   **Träwelling actions** (`prepare_traewelling_action`: `ignore`, `apply_times`, `reimport`,
+   `dismiss`) built 2026-11-30, with tests, and tried on the restored copy: a waiting check-in
+   ignored and undone; on conflicts flagged again from the copy's dismissed ones, new times applied
+   to a trip and undone (every field back, duration included), a re-import and a dismissal, each
+   undone. Not tried with a live Träwelling connection (the copy has none), which none of them needs.
+   **Still to test:** the confirmation request in Claude Desktop.
 5. MCP prompts; production.
 6. Later: bulk route edits, OAuth for claude.ai, then the network tools once
    `network-completion` is merged.

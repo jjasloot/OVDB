@@ -28,9 +28,9 @@ namespace OV_DB.Mcp.Tools;
 [McpServerToolType]
 public class ChangeTools(
     McpChangeService changes, AddTripChange addTrip, ImportRouteChange importRoute, MarkVisitChange markVisit, EditTripsChange editTrips,
-    DiagramDataService diagrams, IDiagramRenderer renderer, McpLookups lookups)
+    TraewellingActionChange traewellingAction, DiagramDataService diagrams, IDiagramRenderer renderer, McpLookups lookups)
 {
-    private readonly IChangeKind[] _kinds = [addTrip, importRoute, markVisit, editTrips];
+    private readonly IChangeKind[] _kinds = [addTrip, importRoute, markVisit, editTrips, traewellingAction];
 
     private const string AfterPrepare =
         "Nothing has been saved. Show the user the summary, the details and every warning, and ask whether to go ahead. " +
@@ -128,6 +128,28 @@ public class ChangeTools(
         var userId = lookups.Begin(user);
         var (request, preview) = await editTrips.PrepareAsync(userId, trip_ids, set_properties, remove_properties, cancellationToken);
         var change = await changes.StoreAsync(userId, TokenId(user), EditTripsChange.KindName, request, preview, cancellationToken);
+        return Prepared(change, preview);
+    }
+
+    [McpServerTool(Name = "prepare_traewelling_action", Title = "Prepare resolving a Träwelling check-in", ReadOnly = true, Idempotent = false, OpenWorld = false)]
+    [Authorize(Policy = McpTokenAuthenticationHandler.WritePolicy)]
+    [Description(
+        "First step of what the app's Träwelling page does with a check-in, other than importing it (that is prepare_add_trip " +
+        "with traewelling_status_id). Saves NOTHING. For a check-in waiting in the inbox: 'ignore' — it leaves the inbox and is " +
+        "not offered again. For a conflict (traewelling_inbox kind 'conflicts': a trip whose check-in was edited or deleted on " +
+        "Träwelling after it was imported): 'apply_times' — the trip takes the check-in's new times; 'reimport' — the trip is " +
+        "unlinked and the check-in goes back to the inbox to be imported again (the old trip is not deleted); 'dismiss' — the " +
+        "trip stays as it is and the notice goes. Works on what OVDB has stored and does not contact Träwelling. Show the " +
+        "preview and ask, then apply_change.")]
+    public async Task<PreparedChange> PrepareTraewellingAction(
+        ClaimsPrincipal? user,
+        [Description("The check-in: a status_id from traewelling_inbox.")] string status_id,
+        [Description("'ignore', 'apply_times', 'reimport' or 'dismiss'.")] string action,
+        CancellationToken cancellationToken = default)
+    {
+        var userId = lookups.Begin(user);
+        var (request, preview) = await traewellingAction.PrepareAsync(userId, status_id, action, cancellationToken);
+        var change = await changes.StoreAsync(userId, TokenId(user), TraewellingActionChange.KindName, request, preview, cancellationToken);
         return Prepared(change, preview);
     }
 
@@ -266,13 +288,19 @@ public class ChangeTools(
         : summary.StartsWith("Import ", StringComparison.Ordinal) ? "Imported " + summary[7..].Replace(", and add a trip", ", and added a trip", StringComparison.Ordinal)
         : summary.StartsWith("Mark ", StringComparison.Ordinal) ? "Marked " + summary[5..]
         : summary.StartsWith("Change ", StringComparison.Ordinal) ? "Changed " + summary[7..]
+        : summary.StartsWith("Ignore ", StringComparison.Ordinal) ? "Ignored " + summary[7..]
+        : summary.StartsWith("Apply ", StringComparison.Ordinal) ? "Applied " + summary[6..]
+        : summary.StartsWith("Unlink ", StringComparison.Ordinal) ? "Unlinked " + summary[7..]
+        : summary.StartsWith("Dismiss ", StringComparison.Ordinal) ? "Dismissed " + summary[8..].Replace(" and keep trip", " and kept trip", StringComparison.Ordinal)
+        : summary.StartsWith("Keep ", StringComparison.Ordinal) ? "Kept " + summary[5..].Replace(", and clear the notice", ", and cleared the notice", StringComparison.Ordinal)
         : "Done: " + summary;
 
     [McpServerTool(Name = "undo_change", Title = "Undo an applied change", ReadOnly = false, Destructive = true, Idempotent = false, OpenWorld = false)]
     [Authorize(Policy = McpTokenAuthenticationHandler.WritePolicy)]
     [Description(
         "Takes back a change that apply_change saved, within 7 days: an added trip is deleted, an imported route too, edited " +
-        "properties get their old values, and every station visit the change marked is put back as it was. It refuses, and says why, when what it would remove " +
+        "properties get their old values, every station visit the change marked is put back as it was, and a Träwelling " +
+        "check-in or conflict is back where it was. It refuses, and says why, when what it would remove " +
         "was edited in the app since, or when an imported route has other trips by now — then the user has to sort it out " +
         "in the app. Only on the user's request.")]
     public async Task<UndoneChange> UndoChange(

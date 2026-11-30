@@ -419,10 +419,37 @@ namespace OV_DB.Services
         /// </summary>
         public async Task RemoveFromInboxAsync(int userId, TraewellingStatusKey key)
         {
-            await _dbContext.TrawellingInboxStatuses
+            // Loaded and removed rather than ExecuteDelete: it also works when a caller has the row
+            // tracked already, and on the test database.
+            var rows = await _dbContext.TrawellingInboxStatuses
                 .Where(s => s.UserId == userId)
                 .WhereStatus(key)
-                .ExecuteDeleteAsync();
+                .ToListAsync();
+            if (rows.Count > 0)
+            {
+                _dbContext.TrawellingInboxStatuses.RemoveRange(rows);
+                await _dbContext.SaveChangesAsync();
+            }
+        }
+
+        public async Task<(TrawellingConflictDto Conflict, TrawellingInboxStatus Row)?> GetStoredConflictAsync(int userId, TraewellingStatusKey key, CancellationToken cancellationToken = default)
+        {
+            if (key.IsEmpty)
+            {
+                return null;
+            }
+            var row = await _dbContext.TrawellingInboxStatuses.AsNoTracking()
+                .Where(s => s.UserId == userId
+                    && (s.State == TrawellingInboxState.ChangedAfterImport || s.State == TrawellingInboxState.DeletedUpstream))
+                .WhereStatus(key)
+                .FirstOrDefaultAsync(cancellationToken);
+            if (row == null)
+            {
+                return null;
+            }
+            // Only the user's id is read from it.
+            var conflict = await BuildConflictDtoAsync(new User { Id = userId }, row);
+            return conflict == null ? null : (conflict, row);
         }
 
         public async Task<List<TrawellingConflictDto>> GetConflictsAsync(User user)
