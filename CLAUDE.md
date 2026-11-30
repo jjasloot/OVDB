@@ -61,7 +61,7 @@ The repository is public, so `OV_DB/appsettings.json` holds **no secrets**: `DBC
 }
 ```
 
-`dev-db/restore.ps1` brings up a MariaDB container on port 3307 with a restored production dump.
+`dev-db/restore.ps1` brings up a MariaDB container on port 3307 with a restored production dump, and then clears production's Träwelling tokens and webhook from the copy (`dev-db/forget-production-traewelling.sql`; run it yourself if you restore another way). To use Träwelling locally, connect again from the local profile page: that gives the copy its own grant.
 
 `Traewelling:EnableBackgroundServices` must be `false` locally. `TraewellingTokenRefreshService` and `TraewellingInboxSweepService` start a few minutes after boot and act on live tokens read from the database — and Träwelling **rotates refresh tokens on use**, so a second instance running against a copy of the database silently invalidates the real one.
 
