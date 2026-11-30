@@ -153,6 +153,8 @@ public sealed record TripGroupRow(string Key, int? Id, string? Detail, List<Trip
 {
     /// <summary>For a country or region: the km of these trips inside it, rather than their whole length.</summary>
     public double? KmInside { get; set; }
+    /// <summary>The same for hours: each trip's duration in the share its route has inside.</summary>
+    public double? HoursInside { get; set; }
 }
 
 public sealed record TripGrouping(List<TripGroupRow> Groups, bool Overlap, string? OverlapNote)
@@ -655,26 +657,27 @@ public class TripQueryService(OVDBDatabaseContext dbContext, IStationTripMatcher
             {
                 continue;
             }
-            double km = 0;
+            double km = 0, hours = 0;
             foreach (var trip in group.Trips)
             {
-                if (shares.TryGetValue((trip.RouteId, area), out var fraction))
+                var fraction = 1.0;
+                if (shares.TryGetValue((trip.RouteId, area), out var share))
                 {
-                    km += trip.DistanceKm * fraction;
+                    fraction = share;
                 }
-                else
+                else if (!measured.Contains(trip.RouteId))
                 {
-                    km += trip.DistanceKm;
-                    if (!measured.Contains(trip.RouteId))
-                    {
-                        unmeasured.Add(trip.TripId);
-                    }
+                    unmeasured.Add(trip.TripId);
                 }
+                km += trip.DistanceKm * fraction;
+                // Time in proportion to distance: the train's speed is taken as even along the route.
+                hours += (trip.DurationHours ?? 0) * fraction;
             }
             group.KmInside = km;
+            group.HoursInside = hours;
         }
-        grouping.KmNote = "km per country or region is the part of each route inside it; a trip still counts once under every one it crosses." +
-            (unmeasured.Count > 0 ? $" {unmeasured.Count} trip(s) are on routes not measured per region yet (OVDB is catching up in the background): their whole km counts in each." : "");
+        grouping.KmNote = "km and hours per country or region are the part of each route inside it (hours in proportion to the km); a trip still counts once under every one it crosses." +
+            (unmeasured.Count > 0 ? $" {unmeasured.Count} trip(s) are on routes not measured per region yet (OVDB is catching up in the background): their whole km and hours count in each." : "");
     }
 
     /// <summary>A grouping's name as the tools take it: a property key keeps its case, the rest is lower case.</summary>

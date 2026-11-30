@@ -512,7 +512,7 @@ public class McpImportRouteTests
         Assert.Equal("Zutphen", prepared.Details["from"]);
         Assert.Equal("Winterswijk", prepared.Details["to"]);
         Assert.Equal("RE 99", prepared.Details["line_number"]);
-        Assert.Equal("Arriva", prepared.Details["operator"]);
+        Assert.Equal("Arriva, linked to OVDB's Arriva", prepared.Details["operator"]);
         Assert.Equal("Zutphen – Vorden, Station – Lichtenvoorde-Groenlo – Winterswijk", prepared.Details["stops"]);
         Assert.Equal("Train", prepared.Details["type"]);
         // No map was chosen: the default one, as the app's importer does.
@@ -601,8 +601,10 @@ public class McpImportRouteTests
 
         var applied = await ApplyAsync(rig, prepared.ChangeId, stationVisits: "all");
 
-        var route = await rig.Context.Routes.Include(r => r.RouteMaps).AsNoTracking().SingleAsync(r => r.RouteId == applied.RouteId);
+        var route = await rig.Context.Routes.Include(r => r.RouteMaps).Include(r => r.Operators).AsNoTracking().SingleAsync(r => r.RouteId == applied.RouteId);
         Assert.Equal("RE 99: Zutphen => Winterswijk", route.Name);
+        // Linked to OVDB's Arriva, as the app's "connect routes" would, not only named.
+        Assert.Equal(2, Assert.Single(route.Operators).Id);
         Assert.Equal(("Zutphen", "Winterswijk", "RE 99", "Arriva"), (route.From, route.To, route.LineNumber, route.OperatingCompany));
         Assert.Equal(Train, route.RouteTypeId);
         Assert.Equal("#00a0e0", route.OverrideColour);

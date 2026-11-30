@@ -108,6 +108,22 @@ public class OsmTools(OVDBDatabaseContext dbContext, IOsmLineService osm, OsmLin
             Service = string.IsNullOrWhiteSpace(l.Service) ? null : l.Service,
             MapperNote = l.Fixme
         }).ToList();
+        // Lines with other numbers between the same two ends (NS's 8100–8400, all Amsterdam Centraal –
+        // Hoofddorp) usually call at the same stops: say so, so one stop lookup does for all of them.
+        foreach (var sameEnds in lines
+            .Where(l => !string.IsNullOrWhiteSpace(l.From) && !string.IsNullOrWhiteSpace(l.To) && !string.IsNullOrWhiteSpace(l.Ref))
+            .GroupBy(l => (From: l.From!.Trim().ToLowerInvariant(), To: l.To!.Trim().ToLowerInvariant(), l.RouteType)))
+        {
+            var refs = sameEnds.Select(l => l.Ref!.Trim()).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            if (refs.Count < 2)
+            {
+                continue;
+            }
+            foreach (var line in sameEnds)
+            {
+                line.SameEndsAs = refs.Where(r => !string.Equals(r, line.Ref!.Trim(), StringComparison.OrdinalIgnoreCase)).ToList();
+            }
+        }
 
         var searched = new Dictionary<string, string>();
         void Echo(string key, string? value)
@@ -376,6 +392,8 @@ public sealed class OsmLineItem
     public string? Colour { get; set; }
     /// <summary>OpenStreetMap's <c>service</c> tag: commuter, regional, long_distance, high_speed, night… — which trains stop most.</summary>
     public string? Service { get; set; }
+    /// <summary>Other lines in this result between the same two ends, the same way: they usually call at the same stops.</summary>
+    public List<string>? SameEndsAs { get; set; }
     /// <summary>The relation's <c>fixme</c> tag: what its mappers say is wrong or missing.</summary>
     public string? MapperNote { get; set; }
 }

@@ -35,9 +35,10 @@ public class TripTools(TripQueryService trips, McpLookups lookups)
         "The user's trips, filtered, and either listed or totalled per group. Use group_by for any question about totals " +
         "(how many, how far, how long, how late, per year/operator/country...) instead of listing trips and adding them up. " +
         "Trips are counted once each, even when they are on several maps; km is per route. " +
-        "With group_by 'country', 'region' or 'operator' a trip can fall in several groups (a cross-border trip counts in " +
-        "every country it crosses, with its whole distance): the result then has groups_overlap=true and the groups do not " +
-        "add up to 'total' — quote 'total' for the overall figure. " +
+        "With group_by 'country' or 'region' a cross-border trip counts once in every country it crosses, and its km and hours " +
+        "only for the part inside each: the trip counts do not add up to 'total', the km and hours about do. With 'operator' a " +
+        "route run by two operators counts in full under each. Either way the result has groups_overlap=true — quote 'total' " +
+        "for the overall figure. " +
         "group_by 'station' counts a trip at the stations at both ends of its route (any mode, within 300 m of where it starts or " +
         "ends); station_history counts the trips that reach a station in any way, trains only where a train does — so the two " +
         "numbers differ by design. " +
@@ -397,6 +398,10 @@ public class TripTools(TripQueryService trips, McpLookups lookups)
             {
                 row.Km = McpLookups.Km(inside);
             }
+            if (g.HoursInside is { } hoursInside && row.Hours != null)
+            {
+                row.Hours = Math.Round(hoursInside, 2);
+            }
             return (Group: g, Row: row);
         }).ToList();
         result.TotalGroups = rows.Count;
@@ -444,7 +449,7 @@ public class TripTools(TripQueryService trips, McpLookups lookups)
         if (grouping.Overlap)
         {
             result.OverlapNote = grouping.OverlapNote + (grouping.KmNote != null
-                ? " Their trip counts therefore add up to more than 'total', which counts each trip once; their km about to it."
+                ? " Their trip counts therefore add up to more than 'total', which counts each trip once; their km and hours add up to about it."
                 : " The groups therefore add up to more than 'total', which counts each trip once.");
         }
         if (grouping.KmNote != null)

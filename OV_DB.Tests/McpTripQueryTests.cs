@@ -137,14 +137,16 @@ public class McpTripQueryTests
         await context.SaveChangesAsync();
         var tools = await TripToolsAsync(context);
 
-        var countries = await tools.QueryTrips(As(Me), new TripFilter { Routes = [ArnhemOberhausen, UtrechtArnhem] }, "country", ["count", "km"], null, null, null, null, null);
+        var countries = await tools.QueryTrips(As(Me), new TripFilter { Routes = [ArnhemOberhausen, UtrechtArnhem] }, "country", ["count", "km", "hours"], null, null, null, null, null);
         var byYear = await tools.QueryTrips(As(Me), new TripFilter { Routes = [ArnhemOberhausen] }, "country+year", ["count", "km"], null, null, null, null, null);
 
         // 95.5 km: 57.3 of it in Germany, 38.2 in the Netherlands, next to the 2 × 57.2 of Utrecht – Arnhem (not measured: whole).
         Assert.Equal(57.3, Group(countries, "Germany").Km);
         Assert.Equal(1, Group(countries, "Germany").Count);
+        // Hours the same way: 1.1667 h, 60 % of the way in Germany.
+        Assert.Equal(Math.Round(1.1667 * 0.6, 2), Group(countries, "Germany").Hours);
         Assert.Equal(Math.Round(38.2 + 2 * 57.2, 1), Group(countries, "Netherlands").Km);
-        Assert.Contains(countries.Notes, n => n.Contains("part of each route inside it") && n.Contains("2 trip(s) are on routes not measured"));
+        Assert.Contains(countries.Notes, n => n.Contains("km and hours per country or region are the part of each route inside it") && n.Contains("2 trip(s) are on routes not measured"));
         Assert.Equal(57.3, Group(byYear, "Germany · 2025").Km);
     }
 

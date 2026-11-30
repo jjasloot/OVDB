@@ -310,11 +310,11 @@ nearest station, so a coordinate slightly off the line is not mistaken for "neve
 the second test, where 20 landmarks took 27 calls and one wrong coordinate gave a false "never".
 - **Groups can overlap, and the result says when they do.** A route lies in every region it
   crosses, so with `country` or `region` a cross-border trip appears in each of its groups: the
-  trip counts do not add up to the total. Its km, though, is only the part inside each
+  trip counts do not add up to the total. Its km and hours, though, are only the part inside each
   (`RouteRegionShares`: the share of the route's length in each of its regions, measured when the
   regions are assigned, so the read tools still touch no geometry; times the route's km, so a
-  corrected length carries through). A route not measured yet counts whole, and the result says
-  how many trips that is. Likewise a route with two operators.
+  corrected length carries through; hours in proportion to the km). A route not measured yet
+  counts whole, and the result says how many trips that is. Likewise a route with two operators.
   Such a result carries `"groups_overlap": true`, the distinct total alongside, and one line
   saying why. `year`, `month`, `day`, `weekday`, `hour`, `route_type` and `route` never overlap;
   `map`, `station` and `property:<key>` can.
@@ -462,6 +462,9 @@ type and the maps are set in the same change, so the route never sits half-confi
   has the section stays on top and their route shows between the dashes.
 - A check-in's note is shown in the preview, with the fact that it is not saved (neither does
   the app's own import keep it).
+- The new route is linked to OVDB's operator of that name, as the app's "connect routes" does
+  (by any of its names, within its region restrictions), so it counts under that operator at
+  once; the preview says so. The app's own importer still sets only the name.
 - The picture draws the user's routes that reach the section's stations, and for stops that are
   no OVDB station (tram, metro and bus stops) the ones passing within 100 m, or a city line would
   show nothing of the user's underneath.
@@ -660,6 +663,16 @@ to opposite-direction routes as "add the trip there"; the import picture drew no
 city line; a route with no ends gave "the route's ends are  – ."; and the gaps prompt now counts
 a missing property by year (bus vehicle types were simply not recorded before 2020) and says
 which types "buses" covered.
+
+**Tested a sixth time 2026-12-01** (2024 country by country, Groningen by train, Rotterdam by
+metro, Saturday's check-ins, "the trips abroad"). Km per country checked out on every
+cross-border route of 2024 and adds up to the total. Found and fixed since: the `query_trips`
+description still said a cross-border trip counts its whole distance in each country; hours per
+country were not split (now in proportion to the km, adding up to the total too); museum and
+island halts ('special' stations) kept the free shortcut around Groningen from firing; four
+Sprinter series with the same ends cost four stop lookups (`osm_find_lines` now marks
+`same_ends_as`); stop labels sat beside a neighbour's square (a spot nearer another stop is now
+a last resort); and an imported route was not linked to its OVDB operator.
 
 **Tested a fifth time 2026-11-30** (2023 by train, Düsseldorf Hbf by tram, Utrecht CS by train,
 the whole inbox, "since last summer, buses and trams"). The year review, the tram run and the

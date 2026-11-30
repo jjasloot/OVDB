@@ -354,6 +354,22 @@ public class McpOsmToolsTests
     }
 
     [Fact]
+    public async Task LinesBetweenTheSameEndsAreSaidToBe()
+    {
+        var (tools, _, _) = await SetUpAsync(
+            (1, "8100", "train", "Zutphen", "Winterswijk"), (2, "8200", "train", "Zutphen", "Winterswijk"),
+            (3, "8300", "train", "Winterswijk", "Zutphen"), (4, "RS 31", "train", "Zutphen", "Lichtenvoorde"));
+
+        var result = await tools.FindLines(As(Me), station_id: Zutphen);
+
+        Assert.Equal(["8200"], result.Lines.Single(l => l.Ref == "8100").SameEndsAs);
+        Assert.Equal(["8100"], result.Lines.Single(l => l.Ref == "8200").SameEndsAs);
+        // The other way round is another calling order; a different end is another line.
+        Assert.Null(result.Lines.Single(l => l.Ref == "8300").SameEndsAs);
+        Assert.Null(result.Lines.Single(l => l.Ref == "RS 31").SameEndsAs);
+    }
+
+    [Fact]
     public async Task AnOperatorIsSearchedByEveryNameOvdbHasForIt()
     {
         var (tools, overpass, _) = await SetUpAsync((2, "RS 31", "train", "Zutphen", "Winterswijk"));

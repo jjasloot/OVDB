@@ -198,7 +198,11 @@ public class ImportRouteChange(
         Add("from", line.From);
         Add("to", line.To);
         Add("line_number", line.Ref);
-        Add("operator", line.Operator);
+        var operators = await OperatorsNamedAsync(line.Operator, cancellationToken);
+        Add("operator", string.IsNullOrWhiteSpace(line.Operator) ? null
+            : operators.Count == 0 ? $"{line.Operator.Trim()} (no OVDB operator by that name: the route keeps the name only)"
+            : $"{line.Operator.Trim()}, linked to OVDB's {string.Join(" / ", operators.Select(o => o.Names.FirstOrDefault() ?? "?"))}" +
+              (operators.Any(o => o.RestrictToRegions.Count > 0) ? " where it runs" : ""));
         Add("length_km", McpLookups.Km(km.Value).ToString(CultureInfo.InvariantCulture));
         Add("stops", string.Join(" – ", stops.Select((stop, i) => stopStations[i]?.StationName ?? OsmLineReader.StopName(stop))));
         Add("type", McpLookups.Pick(dutch, type.Name, type.NameNL));
@@ -232,6 +236,43 @@ public class ImportRouteChange(
                    "Undo refuses once the route has been edited or has another trip on it."
         };
         return (request, preview);
+    }
+
+    /// <summary>OVDB's operators with this name among their names (any case), with their region restrictions.</summary>
+    private async Task<List<Operator>> OperatorsNamedAsync(string? name, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return [];
+        }
+        var wanted = name.Trim();
+        var all = await dbContext.Operators.AsNoTracking().Include(o => o.RestrictToRegions).ToListAsync(cancellationToken);
+        return all.Where(o => (o.Names ?? []).Any(n => string.Equals(n?.Trim(), wanted, StringComparison.OrdinalIgnoreCase))).ToList();
+    }
+
+    private async Task LinkOperatorsAsync(Route route, string? name, CancellationToken cancellationToken)
+    {
+        var named = await OperatorsNamedAsync(name, cancellationToken);
+        if (named.Count == 0)
+        {
+            return;
+        }
+        var regionIds = (route.Regions ?? []).Select(r => r.Id).ToHashSet();
+        var ids = named
+            .Where(o => o.RestrictToRegions.Count == 0 || o.RestrictToRegions.Any(r => regionIds.Contains(r.Id)))
+            .Select(o => o.Id)
+            .ToList();
+        if (ids.Count == 0)
+        {
+            return;
+        }
+        var tracked = await dbContext.Operators.Where(o => ids.Contains(o.Id)).ToListAsync(cancellationToken);
+        route.Operators ??= [];
+        foreach (var op in tracked.Where(op => route.Operators.All(existing => existing.Id != op.Id)))
+        {
+            route.Operators.Add(op);
+        }
+        await dbContext.SaveChangesAsync(cancellationToken);
     }
 
     /// <summary>Routes the user already has that look like this one: importing it again is rarely what is wanted.</summary>
@@ -385,6 +426,10 @@ public class ImportRouteChange(
         {
             throw new McpException($"The route could not be imported: {exception.Message} Nothing was saved.");
         }
+
+        // Linked to the operator as the app's "connect routes" does: by one of its names, and only
+        // in the regions it is restricted to. Before the snapshot, so an undo sees it as imported.
+        await LinkOperatorsAsync(route, line.Operator, cancellationToken);
 
         var result = new ImportRouteResult { RouteId = route.RouteId, RouteSnapshot = await SnapshotAsync(route.RouteId, cancellationToken) ?? "" };
         if (request.Trip != null)
