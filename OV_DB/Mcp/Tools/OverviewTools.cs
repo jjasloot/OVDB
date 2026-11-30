@@ -148,7 +148,8 @@ public class OverviewTools(OVDBDatabaseContext dbContext, TripQueryService trips
         "apart: for a station its region, 'visited' (the user's own record: got_on_off, stopped, visited_undated = marked " +
         "but not dated, or no) and 'trips' (how many of the user's trips start, end or pass within 300 m — so 'no' with trips " +
         "means a route of theirs runs there, not that they never came by; station_history says how); for a region its path " +
-        "(country › province); for an operator all its spellings; for a route its line number, ends, type and trip count; for a " +
+        "(country › province); for an operator all its spellings; for a route its line number, ends, operator, type and trip count (a query like '52:' — a line number " +
+        "and a colon — finds that line's routes, not every name containing it); for a " +
         "property its yes/no counts and most used values. Matching is case-insensitive on part of the name. Several matches is " +
         "normal — pick by the details, or ask the user. Long lists come in pages: pass offset for the next one.")]
     public async Task<ResolveResult> Resolve(
@@ -341,7 +342,15 @@ public class OverviewTools(OVDBDatabaseContext dbContext, TripQueryService trips
     {
         var routes = dbContext.Routes.AsNoTracking()
             .Where(r => r.RouteMaps.Any(rm => rm.Map.UserId == userId));
-        if (text != null)
+        if (text != null && LineQuery(text) is { } line)
+        {
+            // "52:" asks for line 52 itself, not every name with "52:" in it ("152: ", "RB52: "): its line
+            // number, or a name that starts with it — older routes are named "52 Amsterdam Centraal - Zuid".
+            var lowered = line.ToLowerInvariant();
+            routes = routes.Where(r => (r.LineNumber != null && r.LineNumber.Trim().ToLower() == lowered)
+                || r.Name.ToLower().StartsWith(lowered + ":") || r.Name.ToLower().StartsWith(lowered + " "));
+        }
+        else if (text != null)
         {
             routes = routes.Where(NameMatch.AnyContains<Route>(text, r => r.Name, r => r.NameNL, r => r.From, r => r.To, r => r.LineNumber));
         }
@@ -365,15 +374,31 @@ public class OverviewTools(OVDBDatabaseContext dbContext, TripQueryService trips
                 TypeNameNL = r.RouteType.NameNL,
                 Km = r.OverrideDistance != null && r.OverrideDistance > 0 ? r.OverrideDistance.Value : r.CalculatedDistance,
                 Trips = r.RouteInstances.Count(),
-                Last = r.RouteInstances.Max(ri => (DateTime?)ri.Date)
+                Last = r.RouteInstances.Max(ri => (DateTime?)ri.Date),
+                r.OperatingCompany
             })
             .ToListAsync(cancellationToken);
+
+        // Who runs it: the linked operators, else what the route itself says — as group_by 'operator' decides.
+        var pageIds = page.Select(r => r.RouteId).ToList();
+        var linked = (await dbContext.Routes.AsNoTracking()
+                .Where(r => pageIds.Contains(r.RouteId))
+                .SelectMany(r => r.Operators, (r, o) => new { r.RouteId, o.Id })
+                .ToListAsync(cancellationToken))
+            .ToLookup(x => x.RouteId, x => x.Id);
+        var operatorNames = await trips.OperatorNamesAsync(cancellationToken);
+        string? OperatorOf(int routeId, string? typed)
+        {
+            var names = linked[routeId].Where(operatorNames.ContainsKey).Select(id => operatorNames[id]).ToList();
+            return names.Count > 0 ? string.Join(", ", names) : string.IsNullOrWhiteSpace(typed) ? null : typed.Trim();
+        }
 
         result.Matches = page.Select(r => new ResolveItem
         {
             Id = r.RouteId,
             Name = McpLookups.Pick(dutch, r.Name, r.NameNL),
             Detail = TripQueryService.Ends(r.From, r.To),
+            Operator = OperatorOf(r.RouteId, r.OperatingCompany),
             LineNumber = string.IsNullOrWhiteSpace(r.LineNumber) ? null : r.LineNumber,
             Type = r.TypeName == null ? null : McpLookups.Pick(dutch, r.TypeName, r.TypeNameNL),
             Km = McpLookups.Km(r.Km),
@@ -381,6 +406,15 @@ public class OverviewTools(OVDBDatabaseContext dbContext, TripQueryService trips
             LastTrip = McpLookups.Day(r.Last),
             Link = lookups.RouteLink(r.RouteId)
         }).ToList();
+    }
+
+    /// <summary>"52:" or "RE 5 :" — a line number and a colon, nothing after: the line itself is asked for.</summary>
+    public static string? LineQuery(string text)
+    {
+        var trimmed = text.Trim();
+        return trimmed.Length > 1 && trimmed.EndsWith(':') && trimmed.IndexOf(':') == trimmed.Length - 1 && !trimmed.Contains("=>")
+            ? trimmed[..^1].Trim() is { Length: > 0 } line ? line : null
+            : null;
     }
 
     private async Task RegionsAsync(ResolveResult result, string? text, int skip, int max, bool dutch, CancellationToken cancellationToken)
@@ -566,6 +600,8 @@ public sealed class ResolveItem
     public string? Flag { get; set; }
     public string? Type { get; set; }
     public string? LineNumber { get; set; }
+    /// <summary>Routes: who runs it.</summary>
+    public string? Operator { get; set; }
     public List<string>? OtherNames { get; set; }
     public double? Lat { get; set; }
     public double? Lng { get; set; }

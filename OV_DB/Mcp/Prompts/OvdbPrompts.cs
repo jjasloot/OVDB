@@ -79,12 +79,11 @@ public class OvdbPrompts(TimeProvider timeProvider)
                Centraal, or the station named just like the town) even when it is not listed first, and name the other
                matches. Ask me only when two different towns fit (Freiburg im Breisgau and Fribourg/Freiburg in
                Switzerland, say) or you cannot tell which station is the main one.
-            2. osm_find_lines with that station_id, route_type '{kind}' and limit 100. A line comes once per direction and
-               variant: keep one relation per line (ref).
             """;
-        var lookups = $"""
-            OpenStreetMap lookups are limited to {OsmLineService.LookupsPerMinute} a minute (the line search used one;
-            repeats are free): check at most five lines. If you hit the limit, wait the seconds the error names and say so.
+        string Lookups(int searches, int lines) => $"""
+            OpenStreetMap lookups are limited to {OsmLineService.LookupsPerMinute} a minute (the line search used
+            {(searches == 1 ? "one" : "two")}; repeats are free): check at most {(lines == 5 ? "five" : "four")} lines. If you hit the limit, wait the
+            seconds the error names and say so.
             """;
         var noTimetables = """
             OVDB has no timetables: give no times, frequencies, connections or travel durations, and do not guess them.
@@ -97,6 +96,8 @@ public class OvdbPrompts(TimeProvider timeProvider)
 
                 How to go about it:
                 {findStation}
+                2. osm_find_lines with that station_id, route_type 'train' and limit 100. A line comes once per direction
+                   and variant: keep one relation per line (ref).
                 3. Prefer stopping services (S-Bahn, RS, RB, Sprinter, TER, Regio, stoptrein): they call at more stations
                    than intercities. For at most five lines, osm_line_stops: the stops where I have no visit at all, and
                    which of them are OVDB stations.
@@ -108,7 +109,7 @@ public class OvdbPrompts(TimeProvider timeProvider)
                 If no line has a new station, say so plainly, and instead list the stations on these lines where I only
                 stopped and never got on or off: those are the next places to get off. Skip step 5 then.
 
-                {lookups}
+                {Lookups(1, 5)}
 
                 Answer with a short ranked list — line, where it runs, how many new stations and which — and the picture.
                 {noTimetables}
@@ -122,17 +123,23 @@ public class OvdbPrompts(TimeProvider timeProvider)
 
             How to go about it:
             {findStation}
-            3. Which of these lines I have ridden: get_profile for my route types of this kind, then query_trips with
-               filter near (the station's lat and lng, radius_m 5000) and those route_types, group_by 'line_number'.
-               A line I have no trips on is new as a whole. If I have no {kind} trips there at all, say so: then every
-               line is new.
-            4. For at most five lines I have not ridden, osm_line_stops: where each runs and its stops. Count a stop once
+            2. osm_find_lines with that station_id, route_type '{kind}' and limit 100. In a city not every line calls at
+               the main station: take the network these lines belong to and search again with that network and
+               route_type '{kind}' (limit 100). A line comes once per direction and variant: keep one relation per line
+               (ref).
+            3. Which of these lines I have ridden: resolve with kind 'operator' and the lines' operator, then query_trips
+               with filter operators [its id] and group_by 'route_type+line_number' — my type for these may have its own
+               name ('Rail' for trams, say). Without that operator in OVDB, use filter near (the station's lat and lng,
+               radius_m 5000) instead. A key like '2/12' counts for both lines, and 'M52' is line 52. A line I have no
+               trips on is new as a whole. If I have no {kind} trips there at all, say so: then every line is new.
+            4. For at most four lines I have not ridden, osm_line_stops: where each runs and its stops. Count a stop once
                even when it is listed twice (one per platform). Rank the lines by stops, and for each line below the
                first, say how many stops it adds beyond the lines above it.
             5. render_map with subject 'line' (its osm_relation_id) for the first line. Skip line_history: it knows
                nothing about {kind} stops.
+            If I have ridden every line, say so, and name the one I last rode longest ago: it may run elsewhere by now.
 
-            {lookups}
+            {Lookups(2, 4)}
 
             Answer with a short ranked list — line, where it runs, how many stops — and the picture.
             {noTimetables}
@@ -156,11 +163,12 @@ public class OvdbPrompts(TimeProvider timeProvider)
                check-in's station or stop names). Keep only routes whose two ends are those stations, in that order, and
                whose km is close to the check-in's: a route that runs further is the wrong one, as its km would be counted.
                A route that runs the other way is not the one. With several, prefer the one with the check-in's line
-               number, then one run by the check-in's operator, then the one with the latest last_trip, and list the
+               number, then one whose operator is the check-in's, then the one with the latest last_trip, and list the
                others. Träwelling often gives only the kind of train as the line ('Intercity', 'Sprinter'): that matches
-               no line number. With none, try a shorter query (the more distinctive stop name alone) and '<line>: ' (the
-               line number and a colon, e.g. '52: '). With still none, it is a new route: look it up in OpenStreetMap only
-               in step 5, when its turn comes.
+               no line number. With none, try a shorter query (the more distinctive stop name alone), then '<line>:' (the
+               line number and a colon, e.g. '52:': all my routes of that line). An older route may have no ends set and
+               a name like '52 Amsterdam Centraal Station - Zuid': judge it by its name. With still none, it is a new
+               route: look it up in OpenStreetMap only in step 5, when its turn comes.
             3. Check for rides already recorded: query_trips with filter dates [the check-ins' dates]. A check-in at the
                same time as a trip I already have is probably a duplicate.
             4. Show me one table first, without changing anything: per check-in its date, line, from → to, and what you
@@ -202,13 +210,16 @@ public class OvdbPrompts(TimeProvider timeProvider)
                types], group_by 'route' — only the routes with the gap, each with its link.
             6. For the one or two properties I use most: query_trips with filter properties [{key, missing: true}] and the
                public-transport route types, first with group_by 'route_type' for the counts, then listed with
-               show_properties ["*"] (limit 20) for examples. A trip with a related property instead is not a gap: add
-               that key as a second {key, missing: true} filter (a locomotive next to a vehicle type) so those drop out.
-            7. Property keys that look like typos or near-duplicates of another key (from get_profile).
+               show_properties ["*"] (limit 20) for examples. Count it by 'year' too: a property I only started recording
+               at some point is a habit, not a gap — say from when I record it. A trip with a related property instead is
+               not a gap: add that key as a second {key, missing: true} filter (a locomotive next to a vehicle type) so
+               those drop out.
+            7. Property keys that look like typos or near-duplicates of another key (from get_profile), and, among the
+               examples, a value that clearly belongs under another key (a vehicle type under a remark key).
 
             If I ask about one kind of transport ("mainly the trains"), add it to every call: train_only true for trains,
-            otherwise route_types. train_only includes the cable and rack railways I count as trains: say so when they
-            make up a gap.
+            otherwise route_types. train_only includes the cable and rack railways I count as trains, and "buses" may or
+            may not include rail-replacement and on-demand types: say which types you counted.
 
             Report per kind of gap how many trips it affects, with a few examples and their links.
             A missing trip property can be fixed from here, but propose a value only when every comparable trip (same

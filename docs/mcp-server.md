@@ -258,11 +258,15 @@ connection state and last sync. One call and the model knows the user's vocabula
 **`resolve(kind, query?, near_lat?, near_lng?, limit?, offset?, only_visited?)`** — `kind` is
 `station`, `operator`, `route`, `region`, `map` or `property`. Returns candidates with what tells
 them apart: country flag and region path for stations and regions, all `Operator.Names` (an exact
-name first), a route's ends, line number, type and trip count, a property's yes/no counts and ten
+name first), a route's ends, line number, operator (linked, else as typed on the route), type
+and trip count, a property's yes/no counts and ten
 most used values, and for a station the user's visit level plus `trips`: how many of their trips
 start, end or pass within 300 m — so "not visited" does not read as "never been near" (only
 when the matcher's index is already built; resolve does not wait for it). Without a query it
-lists what there is, most used first; a station search takes a query, a position, or both.
+lists what there is, most used first; a station search takes a query, a position, or both. A
+route query of a line number and a colon (`52:`) asks for that line: its line number, or a name
+starting with it ("52 Amsterdam Centraal Station - Zuid", the older naming) — not every name
+with "52:" in it, which for `1:` was 534 routes.
 Up to 100 per call, with `offset` for the next page.
 
 ### Analysis
@@ -440,8 +444,13 @@ type and the maps are set in the same change, so the route never sits half-confi
   trip: the section's two ends as *got on/off*, the OSM stops between as *stopped* (a calling
   pattern exists here, unlike for a plain trip), each only where it adds to the user's record,
   and never a station the user dismissed in the app's own suggestions.
-- Warns when the user already has a route between the same two ends (either way round): adding
-  the trip there is usually what is wanted.
+- Warns when the user already has a route between the same two ends, saying which way it runs:
+  the same way, add the trip there; the other way, that is right only if the user keeps one
+  route for both directions. A route of the same line with no ends set is named too, to be
+  judged by its name.
+- The picture draws the user's routes that reach the section's stations, and for stops that are
+  no OVDB station (tram, metro and bus stops) the ones passing within 100 m, or a city line would
+  show nothing of the user's underneath.
 - Refuses when OpenStreetMap has no track for the section. No straight lines between stops.
 - The stored request holds the relation and the stops, not the track; `apply_change` reads the
   line again (still cached within a change's 15 minutes).
@@ -583,7 +592,9 @@ short way. **Built** (`OV_DB/Mcp/Prompts/OvdbPrompts.cs`): only text, nothing re
   services first, at most five lines (the OSM lookup limit), a station shared by lines counted
   once, and when nothing near is new, the stations where the user only stopped. For trams, buses
   and the like the text is another one: their stops have no visit record, so it asks which lines
-  the user has not ridden (`query_trips` near the station) and ranks those by stops.
+  the user has not ridden and ranks those by stops. It searches the whole network, not only the
+  lines at the main station (Amsterdam Centraal has 6 of the 16 GVB tram lines), checks what was
+  ridden by the lines' operator, and when every line was ridden says which one longest ago.
 - `triage_traewelling_inbox(date?)` — one table of proposals first (import onto which route,
   import a new route, ignore; per conflict apply times, re-import or dismiss), then each change
   prepared, previewed and applied one at a time on the user's yes. The route is found with
@@ -621,6 +632,16 @@ stop as a "new station"; the line warning fired on 7 of 9 train imports for "Int
 year picture lost Prague under a label; and the triage's OSM step failed at hubs and at stops
 without a station. All fixed as described above, plus a direction warning, a note when the inbox
 is cut short, and a link on each `group_by 'route'` group.
+
+**Tested a third time 2026-11-30**, only the changed texts (trams in Amsterdam and Strasbourg,
+"mainly the buses", the whole inbox with three new-route previews). The fixes held. Found and
+fixed since: the tram text searched only around the main station; `resolve` gave no operator, so
+the operator tie-break could not be followed; `52:` matched every name containing it, and missed
+an older route named "52 Amsterdam Centraal Station - Zuid" with no ends set; the import pointed
+to opposite-direction routes as "add the trip there"; the import picture drew nothing under a
+city line; a route with no ends gave "the route's ends are  – ."; and the gaps prompt now counts
+a missing property by year (bus vehicle types were simply not recorded before 2020) and says
+which types "buses" covered.
 
 Not built: an `offset` for `traewelling_inbox`; route ids on '+' groups; per-tier achievement
 dates; a compact `get_profile`; ranking a town's main station first in `resolve`, and keeping its

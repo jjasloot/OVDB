@@ -520,9 +520,29 @@ public class McpImportRouteTests
         Assert.InRange(double.Parse(prepared.Details["length_km"], System.Globalization.CultureInfo.InvariantCulture), 40, 60);
         Assert.Contains("openstreetmap.org/relation/4242", prepared.Details["source"]);
         // The user has ridden between these two stations before, on a route of their own.
-        Assert.Contains(prepared.Warnings, w => w.Contains("already has a route between these ends: \"Zutphen – Winterswijk\" (route 3, line RS 31, 2 trips)"));
+        Assert.Contains(prepared.Warnings, w => w.Contains("already has a route between these ends, the same way: \"Zutphen – Winterswijk\" (route 3, line RS 31, 2 trips)"));
         // Without a trip there is nothing to date a station visit from.
         Assert.Null(prepared.StationVisits);
+    }
+
+    [Fact]
+    public async Task ARouteOfTheSameLineWithoutEndsIsNamed_AndOneTheOtherWayIsSaidToBe()
+    {
+        var rig = await SetUpAsync();
+        var line = new NetTopologySuite.Geometries.LineString([new(6.194, 52.145), new(6.716, 51.968)]);
+        rig.Context.Routes.AddRange(
+            new Route { RouteId = 60, Name = "RE 99 Zutphen - Winterswijk", NameNL = "RE 99 Zutphen - Winterswijk", CalculatedDistance = 44, Share = Guid.NewGuid(), LineString = line },
+            new Route { RouteId = 61, Name = "Winterswijk – Zutphen", NameNL = "Winterswijk – Zutphen", From = "Winterswijk", To = "Zutphen", CalculatedDistance = 44, Share = Guid.NewGuid(), LineString = line });
+        rig.Context.RoutesMaps.AddRange(
+            new RouteMap { RouteMapId = 60, RouteId = 60, MapId = MainMap },
+            new RouteMap { RouteMapId = 61, RouteId = 61, MapId = MainMap });
+        await rig.Context.SaveChangesAsync();
+
+        var (prepared, _) = await PrepareAsync(rig);
+
+        Assert.Contains(prepared.Warnings, w => w.StartsWith("The user has a route of line RE 99 with no start and end set: \"RE 99 Zutphen - Winterswijk\" (route 60"));
+        Assert.Contains(prepared.Warnings, w => w.StartsWith("The user has a route between these ends that runs the other way: \"Winterswijk – Zutphen\" (route 61"));
+        Assert.DoesNotContain(prepared.Warnings, w => w.Contains("(route 61") && w.Contains("the same way"));
     }
 
     [Fact]
@@ -889,6 +909,20 @@ public class McpCheckInFitTests
         var prepared = await rig.Tools.PrepareAddTrip(As(Me), ArnhemOberhausen, traewelling_status_id: "777001");
 
         Assert.Contains(prepared.Warnings, w => w.StartsWith("The route runs Arnhem Centraal → Oberhausen Hbf, and the check-in the other way"));
+    }
+
+    [Fact]
+    public async Task ARouteWithoutEndsSaysSo_InsteadOfComparingNothing()
+    {
+        var rig = await SetUpAsync(CheckInJson("ICE 121", 95000), 777001, "6c1b8a52-1f0e-4a4e-9c34-111111111111", new DateTime(2026, 8, 1, 8, 12, 0));
+        var route = await rig.Context.Routes.SingleAsync(r => r.RouteId == ArnhemOberhausen);
+        (route.From, route.To) = (null, null);
+        await rig.Context.SaveChangesAsync();
+
+        var prepared = await rig.Tools.PrepareAddTrip(As(Me), ArnhemOberhausen, traewelling_status_id: "777001");
+
+        Assert.Contains(prepared.Warnings, w => w.Contains("the route has no start and end set"));
+        Assert.DoesNotContain(prepared.Warnings, w => w.Contains("route's ends are"));
     }
 
     [Fact]

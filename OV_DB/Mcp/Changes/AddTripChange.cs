@@ -246,7 +246,11 @@ public class AddTripChange(
         warnings.AddRange(await DuplicateWarningsAsync(userId, request, dutch, cancellationToken));
         if (checkIn != null)
         {
-            if (!EndsMatch(route.From, route.To, checkIn))
+            if (string.IsNullOrWhiteSpace(route.From) || string.IsNullOrWhiteSpace(route.To))
+            {
+                warnings.Add($"The check-in runs {checkIn.Transport?.Origin?.Name} → {checkIn.Transport?.Destination?.Name}, and the route has no start and end set, so they cannot be compared: check its name.");
+            }
+            else if (!EndsMatch(route.From, route.To, checkIn))
             {
                 warnings.Add($"The check-in runs {checkIn.Transport?.Origin?.Name} → {checkIn.Transport?.Destination?.Name}, and the route's ends are {route.From} – {route.To}. Check it is the right route (the names can differ for the same station).");
             }

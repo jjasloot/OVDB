@@ -467,13 +467,13 @@ public class DiagramDataService(OVDBDatabaseContext dbContext, TripQueryService 
         var reached = new Dictionary<int, int>();
         var routeIds = new HashSet<int>();
         var indexReady = true;
-        if (stationIds.Count > 0 && !waitForIndex && !await matcher.IsRouteIndexWarmAsync(cancellationToken))
+        if (!waitForIndex && !await matcher.IsRouteIndexWarmAsync(cancellationToken))
         {
             // Ask for it to be built, so the next picture has it, and draw this one without.
             warmupQueue.TryEnqueue(userId);
             indexReady = false;
         }
-        if (stationIds.Count > 0 && indexReady)
+        if (indexReady)
         {
             await StationEvidence.EnsureIndexAsync(matcher, warmupQueue, userId, cancellationToken);
             foreach (var stationId in stationIds)
@@ -481,6 +481,25 @@ public class DiagramDataService(OVDBDatabaseContext dbContext, TripQueryService 
                 var found = await matcher.FindStationTripsAsync(userId, stationId, cancellationToken);
                 reached[stationId] = found.Offered.Count;
                 routeIds.UnionWith(found.Offered.Select(c => c.RouteId));
+            }
+            // A tram, metro or bus stop is no OVDB station: the user's routes passing it are found by
+            // where it is, or the picture of a city line would show nothing of theirs underneath.
+            var nearStops = new HashSet<int>();
+            for (var i = 0; i < section.Count; i++)
+            {
+                if (matched[i] == null)
+                {
+                    nearStops.UnionWith((await matcher.FindRoutesNearAsync(section[i].Lat, section[i].Lon, StopRouteMetres, cancellationToken)).Keys);
+                }
+            }
+            nearStops.ExceptWith(routeIds);
+            if (nearStops.Count > 0)
+            {
+                var candidates = nearStops.ToList();
+                routeIds.UnionWith(await dbContext.Routes.AsNoTracking()
+                    .Where(r => candidates.Contains(r.RouteId) && r.RouteMaps.Any(rm => rm.Map.UserId == userId))
+                    .Select(r => r.RouteId)
+                    .ToListAsync(cancellationToken));
             }
         }
 
@@ -690,6 +709,8 @@ public class DiagramDataService(OVDBDatabaseContext dbContext, TripQueryService 
 
     /// <summary>Up to this many stops, a line's diagram names every one.</summary>
     private const int NameEveryStopUpTo = 30;
+    /// <summary>How close a route must pass a stop that is no OVDB station to be drawn under the line.</summary>
+    private const double StopRouteMetres = 100.0;
 
     /// <summary>
     /// The named ends of walks, rides and other routes that are no train: their start and finish are

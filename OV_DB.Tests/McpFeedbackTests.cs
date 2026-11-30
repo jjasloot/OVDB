@@ -220,6 +220,44 @@ public class McpQueryFeedbackTests
     }
 
     [Fact]
+    public async Task ARouteSaysWhoRunsIt_AndALineNumberWithAColonFindsThatLineOnly()
+    {
+        var context = await SeedAsync();
+        // An older route of line 22, named the old way and without its ends set.
+        context.Routes.Add(new OVDB_database.Models.Route
+        {
+            RouteId = 50, Name = "22 Utrecht Centraal - Science Park", NameNL = "22 Utrecht Centraal - Science Park",
+            CalculatedDistance = 8, Share = Guid.NewGuid(),
+            LineString = new NetTopologySuite.Geometries.LineString([new(5.110, 52.089), new(5.17, 52.085)])
+        });
+        context.RoutesMaps.Add(new OVDB_database.Models.RouteMap { RouteMapId = 50, RouteId = 50, MapId = MainMap });
+        await context.SaveChangesAsync();
+        var tools = await OverviewToolsAsync(context);
+
+        var both = await tools.Resolve(As(Me), "route", "Oberhausen");
+        var line = await tools.Resolve(As(Me), "route", "22:");
+        var substring = await tools.Resolve(As(Me), "route", "2:");
+        var tram = await tools.Resolve(As(Me), "route", "Utrecht tram");
+
+        var operators = Assert.Single(both.Matches).Operator;
+        Assert.Contains("NS", operators);
+        Assert.Contains("DB", operators);
+        Assert.Equal([UtrechtTram, 50], line.Matches.Select(m => m.Id!.Value).Order());
+        Assert.Empty(substring.Matches);
+        // Nothing linked and nothing typed: no operator, rather than a guess.
+        Assert.Null(Assert.Single(tram.Matches).Operator);
+    }
+
+    [Theory]
+    [InlineData("52:", "52")]
+    [InlineData(" RE 5 : ", "RE 5")]
+    [InlineData("52: Amsterdam", null)]
+    [InlineData("Hengelo => Utrecht:", null)]
+    [InlineData(":", null)]
+    public void ALineQueryIsANumberAndAColonAlone(string query, string line) =>
+        Assert.Equal(line, OverviewTools.LineQuery(query));
+
+    [Fact]
     public async Task TwoKeysGiveOneGroupPerPair()
     {
         var result = await QueryAsync(groupBy: "route_type+year", limit: 20);

@@ -236,26 +236,50 @@ public class ImportRouteChange(
     /// <summary>Routes the user already has that look like this one: importing it again is rarely what is wanted.</summary>
     private async Task<List<string>> SimilarRoutesAsync(int userId, OSMLineDTO line, bool dutch, CancellationToken cancellationToken)
     {
-        if (string.IsNullOrWhiteSpace(line.From) || string.IsNullOrWhiteSpace(line.To))
-        {
-            return [];
-        }
         var owned = dbContext.Routes.AsNoTracking().Where(r => r.RouteMaps.Any(rm => rm.Map.UserId == userId));
-        // Either way round: OVDB does not record which way a route was ridden.
-        var forwards = owned.Where(NameMatch.Is<Route>(r => r.From, line.From.Trim())).Where(NameMatch.Is<Route>(r => r.To, line.To.Trim()));
-        var backwards = owned.Where(NameMatch.Is<Route>(r => r.From, line.To.Trim())).Where(NameMatch.Is<Route>(r => r.To, line.From.Trim()));
-        var candidates = new[] { forwards, backwards }
-            .Select(query => query.Select(r => new { r.RouteId, r.Name, r.NameNL, r.LineNumber, Trips = r.RouteInstances.Count }).Take(5))
-            .ToList();
-        var found = (await candidates[0].ToListAsync(cancellationToken)).Concat(await candidates[1].ToListAsync(cancellationToken))
-            .DistinctBy(r => r.RouteId)
-            .ToList();
-        return found
-            .Select(r =>
-                $"The user already has a route between these ends: \"{McpLookups.Pick(dutch, r.Name, r.NameNL)}\" (route {r.RouteId}" +
-                (string.IsNullOrWhiteSpace(r.LineNumber) ? "" : $", line {r.LineNumber}") +
-                $", {r.Trips} trip{(r.Trips == 1 ? "" : "s")}). If it is the same line, add the trip there with prepare_add_trip instead of importing it again.")
-            .ToList();
+        var warnings = new List<string>();
+        var seen = new HashSet<int>();
+        string Describe(int routeId, string name, string? nameNL, string? lineNumber, int trips) =>
+            $"\"{McpLookups.Pick(dutch, name, nameNL)}\" (route {routeId}" +
+            (string.IsNullOrWhiteSpace(lineNumber) ? "" : $", line {lineNumber}") +
+            $", {trips} trip{(trips == 1 ? "" : "s")})";
+
+        if (!string.IsNullOrWhiteSpace(line.From) && !string.IsNullOrWhiteSpace(line.To))
+        {
+            var forwards = await owned.Where(NameMatch.Is<Route>(r => r.From, line.From.Trim())).Where(NameMatch.Is<Route>(r => r.To, line.To.Trim()))
+                .Select(r => new { r.RouteId, r.Name, r.NameNL, r.LineNumber, Trips = r.RouteInstances.Count }).Take(5).ToListAsync(cancellationToken);
+            var backwards = await owned.Where(NameMatch.Is<Route>(r => r.From, line.To.Trim())).Where(NameMatch.Is<Route>(r => r.To, line.From.Trim()))
+                .Select(r => new { r.RouteId, r.Name, r.NameNL, r.LineNumber, Trips = r.RouteInstances.Count }).Take(5).ToListAsync(cancellationToken);
+            foreach (var r in forwards.Where(r => seen.Add(r.RouteId)))
+            {
+                warnings.Add($"The user already has a route between these ends, the same way: {Describe(r.RouteId, r.Name, r.NameNL, r.LineNumber, r.Trips)}. " +
+                    "If it is the same line, add the trip there with prepare_add_trip instead of importing it again.");
+            }
+            foreach (var r in backwards.Where(r => seen.Add(r.RouteId)))
+            {
+                warnings.Add($"The user has a route between these ends that runs the other way: {Describe(r.RouteId, r.Name, r.NameNL, r.LineNumber, r.Trips)}. " +
+                    "If they keep one route per direction, importing this direction is right; if they keep one for both, add the trip there.");
+            }
+        }
+
+        // A route of the same line with no ends set says nothing either way by its ends: name it, to be checked by its name.
+        if (!string.IsNullOrWhiteSpace(line.Ref))
+        {
+            var reference = line.Ref.Trim().ToLowerInvariant();
+            var unset = await owned
+                .Where(r => r.From == null || r.From == "" || r.To == null || r.To == "")
+                .Where(r => (r.LineNumber != null && r.LineNumber.Trim().ToLower() == reference)
+                    || r.Name.ToLower().StartsWith(reference + ":") || r.Name.ToLower().StartsWith(reference + " "))
+                .Select(r => new { r.RouteId, r.Name, r.NameNL, r.LineNumber, Trips = r.RouteInstances.Count })
+                .Take(5)
+                .ToListAsync(cancellationToken);
+            foreach (var r in unset.Where(r => seen.Add(r.RouteId)))
+            {
+                warnings.Add($"The user has a route of line {line.Ref.Trim()} with no start and end set: {Describe(r.RouteId, r.Name, r.NameNL, r.LineNumber, r.Trips)}. " +
+                    "Its name may show it is this section; if so, add the trip there with prepare_add_trip instead.");
+            }
+        }
+        return warnings;
     }
 
     /// <summary>
