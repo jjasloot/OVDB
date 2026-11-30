@@ -149,9 +149,17 @@ public sealed class TripSet
     public List<string> Notes { get; } = [];
 }
 
-public sealed record TripGroupRow(string Key, int? Id, string? Detail, List<TripRow> Trips);
+public sealed record TripGroupRow(string Key, int? Id, string? Detail, List<TripRow> Trips)
+{
+    /// <summary>For a country or region: the km of these trips inside it, rather than their whole length.</summary>
+    public double? KmInside { get; set; }
+}
 
-public sealed record TripGrouping(List<TripGroupRow> Groups, bool Overlap, string? OverlapNote);
+public sealed record TripGrouping(List<TripGroupRow> Groups, bool Overlap, string? OverlapNote)
+{
+    /// <summary>How km was counted, when it is the part inside each country or region.</summary>
+    public string? KmNote { get; set; }
+}
 
 /// <summary>
 /// The filter and grouping behind <c>query_trips</c>: one narrow SQL query for the filtered trips,
@@ -592,14 +600,81 @@ public class TripQueryService(OVDBDatabaseContext dbContext, IStationTripMatcher
         }
         if (parts.Length == 2)
         {
-            var (first, firstNote) = await KeysForAsync(userId, trips, Normalise(parts[0]), dutch, regions, cancellationToken);
-            var (second, secondNote) = await KeysForAsync(userId, trips, Normalise(parts[1]), dutch, regions, cancellationToken);
-            return Collect(trips,
-                t => first(t).SelectMany(a => second(t).Select(b => ($"{a.Key} · {b.Key}", (int?)null, (string?)null))),
+            var (firstPart, secondPart) = (Normalise(parts[0]), Normalise(parts[1]));
+            var (first, firstNote) = await KeysForAsync(userId, trips, firstPart, dutch, regions, cancellationToken);
+            var (second, secondNote) = await KeysForAsync(userId, trips, secondPart, dutch, regions, cancellationToken);
+            // A pair with a country or region in it keeps which one, for the km inside it.
+            var areaOfKey = new Dictionary<string, int>();
+            var paired = Collect(trips,
+                t => first(t).SelectMany(a => second(t).Select(b =>
+                {
+                    var key = $"{a.Key} · {b.Key}";
+                    if ((IsArea(firstPart) ? a.Id : IsArea(secondPart) ? b.Id : null) is { } area)
+                    {
+                        areaOfKey[key] = area;
+                    }
+                    return (key, (int?)null, (string?)null);
+                })),
                 string.Join(" ", new[] { firstNote, secondNote }.Where(n => n != null)) is { Length: > 0 } note ? note : null);
+            if (IsArea(firstPart) || IsArea(secondPart))
+            {
+                await CountKmInsideAsync(paired, g => areaOfKey.TryGetValue(g.Key, out var area) ? area : null, cancellationToken);
+            }
+            return paired;
         }
         var (keysOf, overlapNote) = await KeysForAsync(userId, trips, groupBy, dutch, regions, cancellationToken);
-        return Collect(trips, keysOf, overlapNote);
+        var grouping = Collect(trips, keysOf, overlapNote);
+        if (IsArea(groupBy))
+        {
+            await CountKmInsideAsync(grouping, g => g.Id, cancellationToken);
+        }
+        return grouping;
+    }
+
+    private static bool IsArea(string groupBy) => groupBy is "country" or "region";
+
+    /// <summary>
+    /// Km per country or region as the part of each route inside it (<c>RouteRegionShares</c>,
+    /// measured when the route's regions were assigned), so a cross-border trip's km is split
+    /// rather than counted whole in every country. A route not measured yet counts whole, and the
+    /// note says how many.
+    /// </summary>
+    private async Task CountKmInsideAsync(TripGrouping grouping, Func<TripGroupRow, int?> areaOf, CancellationToken cancellationToken)
+    {
+        var routeIds = grouping.Groups.SelectMany(g => g.Trips).Select(t => t.RouteId).Distinct().ToList();
+        var shares = (await dbContext.RouteRegionShares.AsNoTracking()
+                .Where(s => routeIds.Contains(s.RouteId))
+                .Select(s => new { s.RouteId, s.RegionId, s.Fraction })
+                .ToListAsync(cancellationToken))
+            .ToDictionary(s => (s.RouteId, s.RegionId), s => s.Fraction);
+        var measured = shares.Keys.Select(k => k.RouteId).ToHashSet();
+        var unmeasured = new HashSet<int>();
+        foreach (var group in grouping.Groups)
+        {
+            if (areaOf(group) is not { } area)
+            {
+                continue;
+            }
+            double km = 0;
+            foreach (var trip in group.Trips)
+            {
+                if (shares.TryGetValue((trip.RouteId, area), out var fraction))
+                {
+                    km += trip.DistanceKm * fraction;
+                }
+                else
+                {
+                    km += trip.DistanceKm;
+                    if (!measured.Contains(trip.RouteId))
+                    {
+                        unmeasured.Add(trip.TripId);
+                    }
+                }
+            }
+            group.KmInside = km;
+        }
+        grouping.KmNote = "km per country or region is the part of each route inside it; a trip still counts once under every one it crosses." +
+            (unmeasured.Count > 0 ? $" {unmeasured.Count} trip(s) are on routes not measured per region yet (OVDB is catching up in the background): their whole km counts in each." : "");
     }
 
     /// <summary>A grouping's name as the tools take it: a property key keeps its case, the rest is lower case.</summary>
@@ -719,8 +794,8 @@ public class TripQueryService(OVDBDatabaseContext dbContext, IStationTripMatcher
                         : (regions.Path(id, dutch), (int?)id, (string?)null));
                 };
                 overlapNote = countries
-                    ? "A cross-border trip counts in full, with its whole distance, in every country its route crosses."
-                    : "A trip counts in full, with its whole distance, in every region its route crosses — and regions nest (province and sub-region are both listed).";
+                    ? "A cross-border trip counts once in every country its route crosses (its km only for the part inside each)."
+                    : "A trip counts once in every region its route crosses (its km only for the part inside each) — and regions nest (province and sub-region are both listed).";
                 break;
             }
             default:

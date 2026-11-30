@@ -521,6 +521,24 @@ namespace OVDB_database.Migrations
                     b.ToTable("RoutesMaps");
                 });
 
+            modelBuilder.Entity("OVDB_database.Models.RouteRegionShare", b =>
+                {
+                    b.Property<int>("RouteId")
+                        .HasColumnType("int");
+
+                    b.Property<int>("RegionId")
+                        .HasColumnType("int");
+
+                    b.Property<double>("Fraction")
+                        .HasColumnType("double");
+
+                    b.HasKey("RouteId", "RegionId");
+
+                    b.HasIndex("RegionId");
+
+                    b.ToTable("RouteRegionShares");
+                });
+
             modelBuilder.Entity("OVDB_database.Models.RouteType", b =>
                 {
                     b.Property<int>("TypeId")
@@ -1181,6 +1199,23 @@ namespace OVDB_database.Migrations
                         .IsRequired();
 
                     b.Navigation("Map");
+
+                    b.Navigation("Route");
+                });
+
+            modelBuilder.Entity("OVDB_database.Models.RouteRegionShare", b =>
+                {
+                    b.HasOne("OVDB_database.Models.Region", null)
+                        .WithMany()
+                        .HasForeignKey("RegionId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.HasOne("OVDB_database.Models.Route", "Route")
+                        .WithMany()
+                        .HasForeignKey("RouteId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
 
                     b.Navigation("Route");
                 });

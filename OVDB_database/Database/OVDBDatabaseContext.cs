@@ -37,6 +37,7 @@ namespace OVDB_database.Database
         public DbSet<StationMergeIgnore> StationMergeIgnores { get; set; }
         public DbSet<McpToken> McpTokens { get; set; }
         public DbSet<McpChange> McpChanges { get; set; }
+        public DbSet<RouteRegionShare> RouteRegionShares { get; set; }
 
         protected override void OnConfiguring(DbContextOptionsBuilder options)
         {
@@ -88,6 +89,13 @@ namespace OVDB_database.Database
 
             modelBuilder.Entity<Operator>().HasMany(o => o.RunsTrainsInRegions).WithMany(r => r.OperatorsRunningTrains);
             modelBuilder.Entity<Operator>().HasMany(o => o.RestrictToRegions).WithMany(r => r.OperatorsRestrictedToRegion);
+
+            // A route's share in each of its regions goes with the route, and with the region.
+            modelBuilder.Entity<RouteRegionShare>(entity =>
+            {
+                entity.HasOne(s => s.Route).WithMany().HasForeignKey(s => s.RouteId).OnDelete(DeleteBehavior.Cascade);
+                entity.HasOne<Region>().WithMany().HasForeignKey(s => s.RegionId).OnDelete(DeleteBehavior.Cascade);
+            });
 
             // RefreshToken configuration
             modelBuilder.Entity<RefreshToken>(entity =>

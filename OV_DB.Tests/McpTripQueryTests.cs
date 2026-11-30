@@ -125,6 +125,30 @@ public class McpTripQueryTests
     }
 
     [Fact]
+    public async Task KmPerCountryIsThePartInsideIt_WhereTheRouteHasBeenMeasured()
+    {
+        var context = await SeedAsync();
+        // Arnhem – Oberhausen: 40 % in the Netherlands (all of it in Gelderland), 60 % in Germany.
+        context.RouteRegionShares.AddRange(
+            new OVDB_database.Models.RouteRegionShare { RouteId = ArnhemOberhausen, RegionId = Netherlands, Fraction = 0.4 },
+            new OVDB_database.Models.RouteRegionShare { RouteId = ArnhemOberhausen, RegionId = Gelderland, Fraction = 0.4 },
+            new OVDB_database.Models.RouteRegionShare { RouteId = ArnhemOberhausen, RegionId = Germany, Fraction = 0.6 },
+            new OVDB_database.Models.RouteRegionShare { RouteId = ArnhemOberhausen, RegionId = NorthRhineWestphalia, Fraction = 0.6 });
+        await context.SaveChangesAsync();
+        var tools = await TripToolsAsync(context);
+
+        var countries = await tools.QueryTrips(As(Me), new TripFilter { Routes = [ArnhemOberhausen, UtrechtArnhem] }, "country", ["count", "km"], null, null, null, null, null);
+        var byYear = await tools.QueryTrips(As(Me), new TripFilter { Routes = [ArnhemOberhausen] }, "country+year", ["count", "km"], null, null, null, null, null);
+
+        // 95.5 km: 57.3 of it in Germany, 38.2 in the Netherlands, next to the 2 × 57.2 of Utrecht – Arnhem (not measured: whole).
+        Assert.Equal(57.3, Group(countries, "Germany").Km);
+        Assert.Equal(1, Group(countries, "Germany").Count);
+        Assert.Equal(Math.Round(38.2 + 2 * 57.2, 1), Group(countries, "Netherlands").Km);
+        Assert.Contains(countries.Notes, n => n.Contains("part of each route inside it") && n.Contains("2 trip(s) are on routes not measured"));
+        Assert.Equal(57.3, Group(byYear, "Germany · 2025").Km);
+    }
+
+    [Fact]
     public async Task ARouteWithTwoOperatorsCountsUnderEach()
     {
         var result = await QueryAsync(groupBy: "operator", metrics: ["count"]);

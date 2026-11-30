@@ -270,6 +270,8 @@ namespace OV_DB
 
             services.AddHostedService<UpdateRegionService>();
             services.AddHostedService<RefreshRoutesService>();
+            // Catches up the routes whose share per region was never measured; stops when done.
+            services.AddHostedService<RouteRegionSharesBackfillService>();
 
             NetTopologySuite.NtsGeometryServices.Instance = new NetTopologySuite.NtsGeometryServices(
    NetTopologySuite.Geometries.GeometryOverlay.NG);

@@ -1,5 +1,6 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
+using NetTopologySuite.Geometries;
 using NetTopologySuite.Geometries.Prepared;
 using OVDB_database.Database;
 using OVDB_database.Models;
@@ -12,7 +13,11 @@ namespace OV_DB.Services;
 
 public interface IRouteRegionsService
 {
+    /// <summary>Sets the route's regions from its line, and measures how much of it lies in each (<see cref="RouteRegionShare"/>). The caller saves.</summary>
     Task<bool> AssignRegionsToRouteAsync(Route route);
+
+    /// <summary>Measures how much of the route lies in each of the regions it already has, replacing what was stored. The caller saves.</summary>
+    Task MeasureSharesAsync(Route route);
 }
 
 public class RouteRegionsService(OVDBDatabaseContext dbContext, ILogger<RouteRegionsService> logger) : IRouteRegionsService
@@ -22,6 +27,7 @@ public class RouteRegionsService(OVDBDatabaseContext dbContext, ILogger<RouteReg
     private List<Region> _topLevelRegions;
     private ILookup<int, Region> _childrenByParent;
     private Dictionary<int, IPreparedGeometry> _prepared;
+    private Dictionary<int, Geometry> _geometry;
 
     private async Task EnsureHierarchyLoadedAsync()
     {
@@ -30,9 +36,11 @@ public class RouteRegionsService(OVDBDatabaseContext dbContext, ILogger<RouteReg
 
         var allRegions = await dbContext.Regions.Where(r => r.Geometry != null).ToListAsync();
         _prepared = new Dictionary<int, IPreparedGeometry>(allRegions.Count);
+        _geometry = new Dictionary<int, Geometry>(allRegions.Count);
         foreach (var region in allRegions)
         {
             _prepared[region.Id] = PreparedGeometryFactory.Prepare(region.Geometry);
+            _geometry[region.Id] = region.Geometry;
         }
         _topLevelRegions = allRegions.Where(r => !r.ParentRegionId.HasValue).ToList();
         _childrenByParent = allRegions.Where(r => r.ParentRegionId.HasValue).ToLookup(r => r.ParentRegionId.Value);
@@ -79,6 +87,8 @@ public class RouteRegionsService(OVDBDatabaseContext dbContext, ILogger<RouteReg
             }
         }
 
+        await MeasureSharesAsync(route);
+
         var newRegions = route.Regions.Select(r => r.Id).ToHashSet();
         var updated = !existingRegions.SetEquals(newRegions);
         if (updated)
@@ -87,6 +97,50 @@ public class RouteRegionsService(OVDBDatabaseContext dbContext, ILogger<RouteReg
                 route.Name, route.RouteId, string.Join(", ", existingRegions), string.Join(", ", newRegions));
         }
         return updated;
+    }
+
+    public async Task MeasureSharesAsync(Route route)
+    {
+        await EnsureHierarchyLoadedAsync();
+        if (route.RouteId > 0)
+        {
+            dbContext.RouteRegionShares.RemoveRange(await dbContext.RouteRegionShares.Where(s => s.RouteId == route.RouteId).ToListAsync());
+        }
+        var line = route.LineString;
+        if (line == null || line.IsEmpty || line.Length <= 0)
+        {
+            return;
+        }
+        foreach (var region in route.Regions ?? [])
+        {
+            if (Share(region.Id, route) is { } fraction)
+            {
+                dbContext.RouteRegionShares.Add(new RouteRegionShare { Route = route, RouteId = route.RouteId, RegionId = region.Id, Fraction = fraction });
+            }
+        }
+    }
+
+    /// <summary>
+    /// The part of the route's line inside the region, as a share of its length. In degrees, as the
+    /// app's own export measures it: the error is the change of scale along one route, small.
+    /// </summary>
+    private double? Share(int regionId, Route route)
+    {
+        if (!_prepared.TryGetValue(regionId, out var prepared))
+            return null;
+        try
+        {
+            // Most routes lie wholly in a region: the cheap test first, the intersection only at a border.
+            if (prepared.Contains(route.LineString))
+                return 1.0;
+            var inside = _geometry[regionId].Intersection(route.LineString).Length / route.LineString.Length;
+            return Math.Clamp(inside, 0.0, 1.0);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Unable to measure route {RouteId} in region {RegionId}", route.RouteId, regionId);
+            return null;
+        }
     }
 
     private bool Intersects(Region region, Route route)

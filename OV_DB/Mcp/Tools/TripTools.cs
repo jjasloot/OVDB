@@ -392,7 +392,11 @@ public class TripTools(TripQueryService trips, McpLookups lookups)
             }
             // Always known, and what "largest first" sorts on when the metric asked for is absent.
             row.SortCount = g.Trips.Count;
-            row.SortKm = g.Trips.Sum(t => t.DistanceKm);
+            row.SortKm = g.KmInside ?? g.Trips.Sum(t => t.DistanceKm);
+            if (g.KmInside is { } inside && row.Km != null)
+            {
+                row.Km = McpLookups.Km(inside);
+            }
             return (Group: g, Row: row);
         }).ToList();
         result.TotalGroups = rows.Count;
@@ -439,7 +443,13 @@ public class TripTools(TripQueryService trips, McpLookups lookups)
         result.GroupsOverlap = grouping.Overlap;
         if (grouping.Overlap)
         {
-            result.OverlapNote = grouping.OverlapNote + " The groups therefore add up to more than 'total', which counts each trip once.";
+            result.OverlapNote = grouping.OverlapNote + (grouping.KmNote != null
+                ? " Their trip counts therefore add up to more than 'total', which counts each trip once; their km about to it."
+                : " The groups therefore add up to more than 'total', which counts each trip once.");
+        }
+        if (grouping.KmNote != null)
+        {
+            (result.Notes ??= []).Add(grouping.KmNote);
         }
         if (rows.Count > skip + page.Count)
         {

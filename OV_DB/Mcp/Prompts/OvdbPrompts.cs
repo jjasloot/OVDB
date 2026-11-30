@@ -53,8 +53,8 @@ public class OvdbPrompts(TimeProvider timeProvider)
                leave hours out of the comparison and say why.
             2. query_trips for {which} grouped by 'month' (limit 12), by 'route_type', by 'country' (limit 50) and by
                'operator' (limit 10). If a result says it is truncated, say so rather than leaving groups out silently.
-               With overlapping groups (countries, operators), quote 'total' for the overall figure, never a sum. Per
-               country, quote trips, not km: a cross-border trip counts its whole distance in every country. Leave
+               With overlapping groups (countries, operators), quote 'total' for the overall figure, never a sum. Km per
+               country is the part inside it; if a note says some routes are not measured yet, say the km is rough. Leave
                '(no operator)' out of the operators (walks, rides and the like), or say what it is.
             3. Records for {which}: query_trips listing trips with sort 'longest' (limit 3), sort 'speed_kmh' (limit 3) and
                sort 'arrival_delay_min' (limit 3, the worst delays). Leave out a record the data does not have.

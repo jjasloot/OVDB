@@ -309,8 +309,12 @@ matcher's route index. Where none does, how close the user's routes come (within
 nearest station, so a coordinate slightly off the line is not mistaken for "never". Built after
 the second test, where 20 landmarks took 27 calls and one wrong coordinate gave a false "never".
 - **Groups can overlap, and the result says when they do.** A route lies in every region it
-  crosses, so with `country` or `region` a cross-border trip appears in each of its groups with
-  its whole distance: the rows do not add up to the total. Likewise a route with two operators.
+  crosses, so with `country` or `region` a cross-border trip appears in each of its groups: the
+  trip counts do not add up to the total. Its km, though, is only the part inside each
+  (`RouteRegionShares`: the share of the route's length in each of its regions, measured when the
+  regions are assigned, so the read tools still touch no geometry; times the route's km, so a
+  corrected length carries through). A route not measured yet counts whole, and the result says
+  how many trips that is. Likewise a route with two operators.
   Such a result carries `"groups_overlap": true`, the distinct total alongside, and one line
   saying why. `year`, `month`, `day`, `weekday`, `hour`, `route_type` and `route` never overlap;
   `map`, `station` and `property:<key>` can.
