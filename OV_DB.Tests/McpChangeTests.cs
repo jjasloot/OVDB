@@ -786,6 +786,219 @@ public class McpCheckInImportTests
     }
 }
 
+public class McpCheckInFitTests
+{
+    /// <summary>A check-in on the line the test relation maps, RE 99 Zutphen → Winterswijk, about the section's length.</summary>
+    private const string Re99CheckIn = """
+        {
+            "id": 777002,
+            "uuid": "6c1b8a52-1f0e-4a4e-9c34-222222222222",
+            "body": "",
+            "createdAt": "2020-02-02T10:00:00+01:00",
+            "checkin": {
+                "category": "regional",
+                "number": "RE 99",
+                "lineName": "RE 99",
+                "distance": 50000,
+                "duration": 44,
+                "operator": { "id": 1, "name": "Arriva" },
+                "origin": {
+                    "station": { "id": 1, "name": "Zutphen", "latitude": 52.145, "longitude": 6.194 },
+                    "departurePlanned": "2020-02-02T10:31:00+01:00",
+                    "departureReal": "2020-02-02T10:33:00+01:00"
+                },
+                "destination": {
+                    "station": { "id": 2, "name": "Winterswijk", "latitude": 51.968, "longitude": 6.716 },
+                    "arrivalPlanned": "2020-02-02T11:15:00+01:00",
+                    "arrivalReal": "2020-02-02T11:15:00+01:00"
+                }
+            }
+        }
+        """;
+
+    private static async Task<Rig> SetUpAsync(string payload, int statusId, string uuid, DateTime departureUtc)
+    {
+        var rig = await ChangeRig.SetUpAsync();
+        rig.Context.TrawellingInboxStatuses.Add(new TrawellingInboxStatus
+        {
+            UserId = Me, TrawellingStatusId = statusId, TrawellingStatusUuid = uuid, PayloadJson = payload, State = TrawellingInboxState.Pending,
+            DepartureAt = departureUtc, ReceivedAt = departureUtc, LastEventAt = departureUtc
+        });
+        await rig.Context.SaveChangesAsync();
+        return rig;
+    }
+
+    [Theory]
+    [InlineData("RE 5", "RE5", true)]
+    [InlineData("Bus 12", "12", true)]
+    [InlineData("IC", "IC 3500", true)]
+    [InlineData("S 1", "s1", true)]
+    [InlineData("ICE 240", "IC 77", false)]
+    [InlineData("IC", "ICE 240", false)]
+    [InlineData("RE 5", "RE 50", false)]
+    public void LineNamesAreComparedLoosely(string a, string b, bool same)
+    {
+        Assert.Equal(same, AddTripChange.SameLine(a, b));
+        Assert.Equal(same, AddTripChange.SameLine(b, a));
+    }
+
+    [Fact]
+    public async Task ACheckInPutOnAnotherLinesRoute_IsWarnedAboutItsLineAndKm()
+    {
+        // The ICE 121 check-in from Arnhem to Oberhausen, 95 km.
+        var rig = await SetUpAsync(CheckInJson("ICE 121", 95000), 777001, "6c1b8a52-1f0e-4a4e-9c34-111111111111", new DateTime(2026, 8, 1, 8, 12, 0));
+
+        var right = await rig.Tools.PrepareAddTrip(As(Me), ArnhemOberhausen, traewelling_status_id: "777001");
+        var wrong = await rig.Tools.PrepareAddTrip(As(Me), ArnhemZutphen, traewelling_status_id: "777001");
+
+        Assert.DoesNotContain(right.Warnings ?? [], w => w.Contains("line number") || w.Contains("km, which is what"));
+        Assert.Contains(wrong.Warnings, w => w.Contains("The check-in is on ICE 121, and the route's line number is RE 7500"));
+        Assert.Contains(wrong.Warnings, w => w.Contains("The check-in covers 95 km and the route is 30.1 km") && w.Contains("shorter than the ride"));
+    }
+
+    [Fact]
+    public void AKindOfTrainIsNoLine_AndARideTheOtherWayIsNamed()
+    {
+        static TrawellingTripDto Ride(string line, string from, string to) => new()
+        {
+            Transport = new TrawellingTransportDto
+            {
+                LineName = line, Distance = 20900,
+                Origin = new TrawellingStopoverDto { Name = from }, Destination = new TrawellingStopoverDto { Name = to }
+            }
+        };
+
+        // Träwelling's "line" for most NS rides is only the kind of train.
+        Assert.Empty(AddTripChange.CheckInWarnings(Ride("Intercity", "Utrecht Centraal", "Amersfoort Centraal"), "600", 21));
+        Assert.Empty(AddTripChange.CheckInWarnings(Ride("Sprinter", "Utrecht Centraal", "Amersfoort Centraal"), "SPR 5600", 21));
+        Assert.Single(AddTripChange.CheckInWarnings(Ride("ICE 240", "Hengelo", "Utrecht Centraal"), "1700", 21));
+
+        Assert.True(AddTripChange.RunsTheOtherWay("Amsterdam, Zuid", "Amsterdam, Centraal Station", Ride("52", "Amsterdam, Centraal Station", "Amsterdam Zuid")));
+        Assert.False(AddTripChange.RunsTheOtherWay("Amsterdam, Zuid", "Amsterdam, Centraal Station", Ride("52", "Amsterdam Zuid", "Amsterdam, Centraal Station")));
+        // A loop starts and ends at the same station: either way is its own way.
+        Assert.False(AddTripChange.RunsTheOtherWay("Zutphen", "Zutphen", Ride("RS 31", "Zutphen", "Zutphen")));
+    }
+
+    [Fact]
+    public async Task ARideTheOtherWayIsWarnedAbout_InThePreview()
+    {
+        // Arnhem → Oberhausen route, the check-in from Oberhausen to Arnhem.
+        var rig = await SetUpAsync(CheckInJson("ICE 121", 95000).Replace("Arnhem Centraal", "@").Replace("Oberhausen Hbf", "Arnhem Centraal").Replace("@", "Oberhausen Hbf"),
+            777001, "6c1b8a52-1f0e-4a4e-9c34-111111111111", new DateTime(2026, 8, 1, 8, 12, 0));
+
+        var prepared = await rig.Tools.PrepareAddTrip(As(Me), ArnhemOberhausen, traewelling_status_id: "777001");
+
+        Assert.Contains(prepared.Warnings, w => w.StartsWith("The route runs Arnhem Centraal → Oberhausen Hbf, and the check-in the other way"));
+    }
+
+    [Fact]
+    public async Task ARouteThatRunsFurtherThanTheRideIsWarnedAbout()
+    {
+        // A 20 km ride booked onto the 95.5 km route would count 75 km too many.
+        var rig = await SetUpAsync(CheckInJson("ICE 121", 20000), 777001, "6c1b8a52-1f0e-4a4e-9c34-111111111111", new DateTime(2026, 8, 1, 8, 12, 0));
+
+        var prepared = await rig.Tools.PrepareAddTrip(As(Me), ArnhemOberhausen, traewelling_status_id: "777001");
+
+        Assert.Contains(prepared.Warnings, w => w.Contains("covers 20 km and the route is 95.5 km") && w.Contains("runs further than the ride"));
+    }
+
+    [Fact]
+    public async Task ANewRouteCanImportACheckInInTheSameChange_AndUndoPutsItBack()
+    {
+        var rig = await SetUpAsync(Re99CheckIn, 777002, "6c1b8a52-1f0e-4a4e-9c34-222222222222", new DateTime(2020, 2, 2, 9, 33, 0));
+
+        var raw = await rig.Tools.PrepareImportRoute(As(Me), OsmTestData.Relation, Train, OsmTestData.ZutphenStop, OsmTestData.WinterswijkStop,
+            then_add_trip: new TripInput { TraewellingStatusId = "777002" });
+        var prepared = System.Text.Json.JsonSerializer.Deserialize<PreparedChange>(raw.Content.OfType<TextContentBlock>().Single().Text, McpSetup.JsonOptions);
+
+        // Date and times from the check-in; it matches the section, so no warning about the ride's fit.
+        Assert.Equal("2020-02-02", prepared.Details["trip_date"]);
+        Assert.Equal("2020-02-02T10:33", prepared.Details["trip_start"]);
+        Assert.Equal("2020-02-02T10:31", prepared.Details["trip_scheduled_start"]);
+        Assert.StartsWith("6c1b8a52-1f0e-4a4e-9c34-222222222222: RE 99 Zutphen → Winterswijk", prepared.Details["imports_check_in"]);
+        Assert.DoesNotContain(prepared.Warnings ?? [], w => w.Contains("The check-in"));
+        Assert.Contains("back to the Träwelling inbox", prepared.Undo);
+
+        var applied = await rig.Tools.ApplyChange(As(Me), null, null, prepared.ChangeId, "none");
+
+        var trip = await rig.Context.RouteInstances.AsNoTracking().SingleAsync(ri => ri.RouteInstanceId == applied.TripId);
+        Assert.Equal(777002, trip.TrawellingStatusId);
+        Assert.Equal("6c1b8a52-1f0e-4a4e-9c34-222222222222", trip.TrawellingStatusUuid);
+        Assert.False(await rig.Context.TrawellingInboxStatuses.AnyAsync());
+
+        await rig.Tools.UndoChange(As(Me), prepared.ChangeId);
+
+        Assert.False(await rig.Context.Routes.AnyAsync(r => r.RouteId == applied.RouteId));
+        var row = await rig.Context.TrawellingInboxStatuses.AsNoTracking().SingleAsync();
+        Assert.Equal((777002, TrawellingInboxState.Pending), (row.TrawellingStatusId, row.State));
+    }
+
+    [Fact]
+    public async Task ACheckInOnASectionWithOtherEndsIsWarnedAbout()
+    {
+        // The Arnhem–Oberhausen check-in on the Zutphen–Winterswijk section.
+        var rig = await SetUpAsync(CheckInJson("ICE 121", 95000), 777001, "6c1b8a52-1f0e-4a4e-9c34-111111111111", new DateTime(2026, 8, 1, 8, 12, 0));
+
+        var raw = await rig.Tools.PrepareImportRoute(As(Me), OsmTestData.Relation, Train, OsmTestData.ZutphenStop, OsmTestData.WinterswijkStop,
+            then_add_trip: new TripInput { TraewellingStatusId = "777001" });
+        var prepared = System.Text.Json.JsonSerializer.Deserialize<PreparedChange>(raw.Content.OfType<TextContentBlock>().Single().Text, McpSetup.JsonOptions);
+
+        Assert.Contains(prepared.Warnings, w => w.Contains("this section runs Zutphen – Winterswijk") && w.Contains("from_stop and to_stop"));
+        Assert.Contains(prepared.Warnings, w => w.Contains("The check-in is on ICE 121, and the route's line number is RE 99"));
+        Assert.Empty(rig.Context.McpChanges.Where(c => c.AppliedAt != null));
+    }
+
+    [Fact]
+    public async Task ImportingACheckIn_TheLegBeforeAChangeOfTrainsIsNotADuplicate_ARideCheckedIntoTwiceIs()
+    {
+        // 10:12–11:20, then the next leg at 11:35, and the same ride checked into again at 10:40.
+        var rig = await SetUpAsync(CheckInJson("ICE 121", 95000), 777001, "6c1b8a52-1f0e-4a4e-9c34-111111111111", new DateTime(2026, 8, 1, 8, 12, 0));
+        rig.Context.TrawellingInboxStatuses.AddRange(
+            Waiting(CheckInJson("RE 19", 30000, 777003, "33333333", "11:35", "12:10"), 777003, new DateTime(2026, 8, 1, 9, 35, 0)),
+            Waiting(CheckInJson("ICE 121", 95000, 777004, "44444444", "10:40", "11:20"), 777004, new DateTime(2026, 8, 1, 8, 40, 0)));
+        await rig.Context.SaveChangesAsync();
+
+        var prepared = await rig.Tools.PrepareAddTrip(As(Me), ArnhemOberhausen, traewelling_status_id: "777001");
+
+        var duplicate = Assert.Single(prepared.Warnings, w => w.Contains("at nearly the same time"));
+        Assert.Contains("777004", duplicate);
+        Assert.DoesNotContain("777003", duplicate);
+    }
+
+    private static TrawellingInboxStatus Waiting(string payload, int statusId, DateTime departureUtc) => new()
+    {
+        UserId = Me, TrawellingStatusId = statusId, PayloadJson = payload, State = TrawellingInboxState.Pending,
+        DepartureAt = departureUtc, ReceivedAt = departureUtc, LastEventAt = departureUtc
+    };
+
+    private static string CheckInJson(string line, int metres, int id = 777001, string uuid = "111111111111", string departs = "10:12", string arrives = "11:20") => $$"""
+        {
+            "id": {{id}},
+            "uuid": "6c1b8a52-1f0e-4a4e-9c34-{{uuid.PadLeft(12, '0')}}",
+            "body": "",
+            "createdAt": "2026-08-01T10:00:00+02:00",
+            "checkin": {
+                "category": "nationalExpress",
+                "number": "{{line}}",
+                "lineName": "{{line}}",
+                "distance": {{metres}},
+                "duration": 68,
+                "operator": { "id": 1, "name": "DB Fernverkehr AG" },
+                "origin": {
+                    "station": { "id": 1, "name": "Arnhem Centraal", "latitude": 51.985, "longitude": 5.899 },
+                    "departurePlanned": "2026-08-01T{{departs}}:00+02:00",
+                    "departureReal": "2026-08-01T{{departs}}:00+02:00"
+                },
+                "destination": {
+                    "station": { "id": 2, "name": "Oberhausen Hbf", "latitude": 51.474, "longitude": 6.852 },
+                    "arrivalPlanned": "2026-08-01T{{arrives}}:00+02:00",
+                    "arrivalReal": "2026-08-01T{{arrives}}:00+02:00"
+                }
+            }
+        }
+        """;
+}
+
 /// <summary>Marking a station visited without a trip, and changing the properties of trips the user has.</summary>
 public class McpMarkVisitAndEditTests
 {

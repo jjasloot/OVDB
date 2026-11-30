@@ -37,6 +37,31 @@ public class McpTripQueryTests
     }
 
     [Fact]
+    public async Task LacksFindsTheTripsWithAGap_AsTheGroupingsCountThem()
+    {
+        // The tram line has no operator linked and none typed; trips 2 and 5 have no times.
+        var noOperator = await QueryAsync(new TripFilter { Lacks = ["operator"] });
+        var noTimes = await QueryAsync(new TripFilter { Lacks = ["Times "] });
+        var both = await QueryAsync(new TripFilter { Lacks = ["operator", "times"] });
+        var noCountry = await QueryAsync(new TripFilter { Lacks = ["country", "line_number", "route_type"] });
+        var grouped = await QueryAsync(groupBy: "operator");
+
+        Assert.Equal([7, 8], noOperator.Trips.Select(t => t.TripId).Order());
+        Assert.Equal(Group(grouped, "(no operator)").Count, noOperator.Total.Count);
+        Assert.Equal([2, 5], noTimes.Trips.Select(t => t.TripId).Order());
+        Assert.Equal(new[] { "times" }, Assert.IsType<List<string>>(noTimes.Filter["lacks"]));
+        Assert.Equal(0, both.Total.Count);
+        Assert.Equal(0, noCountry.Total.Count);
+        var unknown = await Assert.ThrowsAsync<McpException>(() => QueryAsync(new TripFilter { Lacks = ["colour"] }));
+        Assert.Contains("'colour'", unknown.Message);
+
+        // Grouped by route, each route says where to open it.
+        var routes = await QueryAsync(new TripFilter { Lacks = ["operator"] }, groupBy: "route");
+        Assert.Equal($"https://ovdb.example/admin/routes/{UtrechtTram}", Assert.Single(routes.Groups).Link);
+        Assert.Null(grouped.Groups[0].Link);
+    }
+
+    [Fact]
     public async Task FilteringOnBothMapsStillCountsTheSharedTripOnce()
     {
         var result = await QueryAsync(new TripFilter { Maps = [MainMap, TramMap] });

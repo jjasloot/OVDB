@@ -289,6 +289,31 @@ public class McpTraewellingInboxTests
     }
 
     [Fact]
+    public async Task ACheckInsStopsAreTiedToOvdbStationsByWhereTheyAre()
+    {
+        var (tools, context) = await SetUpAsync();
+        // Arnhem where OVDB has it; Utrecht Centraal about 450 m off but with the same name; and a
+        // stop 200 m from Zutphen under another name. Karlsruhe has no OVDB station at all.
+        var nearby = CheckInJson
+            .Replace("\"Karlsruhe Hbf\", \"latitude\": 48.993207, \"longitude\": 8.400977", "\"Arnhem Centraal\", \"latitude\": 51.985, \"longitude\": 5.899")
+            .Replace("\"Stuttgart Hbf\", \"latitude\": 48.784084, \"longitude\": 9.181635", "\"Utrecht Centraal\", \"latitude\": 52.093, \"longitude\": 5.110");
+        var renamed = CheckInJson
+            .Replace("\"Karlsruhe Hbf\", \"latitude\": 48.993207, \"longitude\": 8.400977", "\"Zutphen, Busstation\", \"latitude\": 52.1465, \"longitude\": 6.1955");
+        context.TrawellingInboxStatuses.AddRange(
+            Row(Me, 1, TrawellingInboxState.Pending, nearby, "2026-08-01T08:00:00"),
+            Row(Me, 2, TrawellingInboxState.Pending, renamed, "2026-07-01T08:00:00"),
+            Row(Me, 3, TrawellingInboxState.Pending, CheckInJson, "2026-06-01T08:00:00"));
+        await context.SaveChangesAsync();
+
+        var result = await tools.TraewellingInbox(As(Me), "unimported");
+
+        Assert.Equal((Arnhem, 5), (result.Unimported[0].FromStationId, result.Unimported[0].ToStationId));
+        Assert.Equal(Zutphen, result.Unimported[1].FromStationId);
+        Assert.Null(result.Unimported[1].ToStationId);
+        Assert.Equal((null, null), (result.Unimported[2].FromStationId, result.Unimported[2].ToStationId));
+    }
+
+    [Fact]
     public async Task TheNewestCheckInsComeFirst_AndTheTotalSurvivesTheLimit()
     {
         var (tools, context) = await SetUpAsync();
@@ -302,6 +327,7 @@ public class McpTraewellingInboxTests
 
         Assert.Equal(3, result.Total);
         Assert.Equal(["2", "1"], result.Unimported.Select(c => c.StatusId));
+        Assert.Contains("Showing the newest 2 of 3", result.Note);
     }
 
     [Fact]

@@ -102,10 +102,25 @@ public class ImportRouteChange(
 
         var warnings = new List<string>();
         AddTripRequest? tripRequest = null;
+        TrawellingTripDto? checkIn = null;
         if (trip != null)
         {
+            // A check-in as the ride: its date and times unless others were given, as prepare_add_trip does.
+            string? date = trip.Date, startTime = trip.StartTime, endTime = trip.EndTime,
+                scheduledStartTime = trip.ScheduledStartTime, scheduledEndTime = trip.ScheduledEndTime;
+            TraewellingStatusKey statusKey = default;
+            if (!string.IsNullOrWhiteSpace(trip.TraewellingStatusId))
+            {
+                (checkIn, statusKey) = await addTrip.WaitingCheckInAsync(userId, trip.TraewellingStatusId, cancellationToken);
+                var times = CheckInTimes.Of(checkIn);
+                date ??= times.Date;
+                startTime ??= times.Start;
+                endTime ??= times.End;
+                scheduledStartTime ??= times.ScheduledStart;
+                scheduledEndTime ??= times.ScheduledEnd;
+            }
             var (day, start, end, scheduledStart, scheduledEnd) = AddTripChange.ParseWhen(
-                trip.Date, trip.StartTime, trip.EndTime, trip.ScheduledStartTime, trip.ScheduledEndTime, today, warnings);
+                date, startTime, endTime, scheduledStartTime, scheduledEndTime, today, warnings);
             tripRequest = new AddTripRequest
             {
                 Date = day,
@@ -113,7 +128,8 @@ public class ImportRouteChange(
                 End = end,
                 ScheduledStart = scheduledStart,
                 ScheduledEnd = scheduledEnd,
-                Properties = AddTripChange.CleanProperties(trip.Properties)
+                Properties = AddTripChange.CleanProperties(trip.Properties),
+                TraewellingStatusId = statusKey.IsEmpty ? null : statusKey.ToString()
             };
         }
 
@@ -159,6 +175,16 @@ public class ImportRouteChange(
         }
         // OVDB's own station names where a stop is one: "Lichtenvoorde-Groenlo", not "Lievelde, Lichtenvoorde-Groenlo".
         var stopStations = await osmLines.MatchAsync(stops, cancellationToken);
+        if (checkIn != null && stops.Count >= 2)
+        {
+            string StopName(int i) => stopStations[i]?.StationName ?? OsmLineReader.StopName(stops[i]);
+            var (first, last) = (StopName(0), StopName(stops.Count - 1));
+            if (!AddTripChange.EndsMatch(first, last, checkIn))
+            {
+                warnings.Add($"The check-in runs {checkIn.Transport?.Origin?.Name} → {checkIn.Transport?.Destination?.Name}, and this section runs {first} – {last}. Check from_stop and to_stop (the names can differ for the same station).");
+            }
+            warnings.AddRange(AddTripChange.CheckInWarnings(checkIn, line.Ref, km.Value));
+        }
 
         var diff = new Dictionary<string, string>();
         void Add(string key, string? value)
@@ -186,6 +212,8 @@ public class ImportRouteChange(
             Add("trip_scheduled_start", McpLookups.LocalTime(tripRequest.ScheduledStart));
             Add("trip_scheduled_end", McpLookups.LocalTime(tripRequest.ScheduledEnd));
             Add("trip_properties", tripRequest.Properties.Count == 0 ? null : string.Join("; ", tripRequest.Properties.Select(p => p.Value != null ? $"{p.Key}: {p.Value}" : $"{p.Key}: {(p.Bool == true ? "yes" : "no")}")));
+            Add("imports_check_in", checkIn == null ? null
+                : $"{tripRequest.TraewellingStatusId}: {checkIn.Transport?.LineName} {checkIn.Transport?.Origin?.Name} → {checkIn.Transport?.Destination?.Name} (it leaves the Träwelling inbox)");
         }
 
         var withTrip = tripRequest == null ? "" : $", and add a trip on it on {McpLookups.Day(tripRequest.Date)}";
@@ -198,7 +226,8 @@ public class ImportRouteChange(
             StationVisitsNote = proposals.Count > 0 ? null
                 : tripRequest == null ? "No station visits without a ride: a visit is dated from a trip. Add then_add_trip to have them proposed."
                 : "Nothing to propose: the section's stations are already marked at that level from this date or earlier, or are no railway stations.",
-            Undo = "Can be undone for 7 days: the trip (if one was added) and the route are deleted and any station visit that was marked is put back. " +
+            Undo = "Can be undone for 7 days: the trip (if one was added) and the route are deleted and any station visit that was marked is put back" +
+                   (checkIn == null ? ". " : ", and the check-in goes back to the Träwelling inbox. ") +
                    "Undo refuses once the route has been edited or has another trip on it."
         };
         return (request, preview);
@@ -398,4 +427,6 @@ public sealed class TripInput
     public string? ScheduledStartTime { get; set; }
     public string? ScheduledEndTime { get; set; }
     public TripPropertyInput[]? Properties { get; set; }
+    /// <summary>A Träwelling check-in waiting in the inbox that this ride imports: date and times come from it unless given.</summary>
+    public string? TraewellingStatusId { get; set; }
 }

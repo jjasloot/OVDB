@@ -189,24 +189,21 @@ public class AddTripChange(
         TraewellingStatusKey statusKey = default;
         if (!string.IsNullOrWhiteSpace(traewellingStatusId))
         {
-            statusKey = TraewellingStatusKey.Parse(traewellingStatusId.Trim());
-            var stored = await traewelling.GetStoredCheckInAsync(userId, statusKey, cancellationToken)
-                ?? throw new McpException(
-                    $"Check-in {traewellingStatusId} is not waiting in the Träwelling inbox: it may be imported or ignored already, or never have arrived. traewelling_inbox lists what is waiting.");
-            checkIn = stored.Trip;
-            statusKey = TraewellingStatusKey.Of(stored.Row);
-            var origin = checkIn.Transport?.Origin;
-            var destination = checkIn.Transport?.Destination;
-            static string? Stamp(DateTime? at) => at?.ToString("yyyy-MM-dd'T'HH:mm", CultureInfo.InvariantCulture);
-            date ??= McpLookups.Day(origin?.DepartureReal ?? origin?.DepartureScheduled);
-            startTime ??= Stamp(origin?.DepartureReal ?? origin?.DepartureScheduled);
-            endTime ??= Stamp(destination?.ArrivalReal ?? destination?.ArrivalScheduled);
-            scheduledStartTime ??= Stamp(origin?.DepartureScheduled);
-            scheduledEndTime ??= Stamp(destination?.ArrivalScheduled);
+            (checkIn, statusKey) = await WaitingCheckInAsync(userId, traewellingStatusId, cancellationToken);
+            var given = CheckInTimes.Of(checkIn);
+            date ??= given.Date;
+            startTime ??= given.Start;
+            endTime ??= given.End;
+            scheduledStartTime ??= given.ScheduledStart;
+            scheduledEndTime ??= given.ScheduledEnd;
         }
         var route = await dbContext.Routes.AsNoTracking()
             .Where(r => r.RouteId == routeId && r.RouteMaps.Any(rm => rm.Map.UserId == userId))
-            .Select(r => new { r.Name, r.NameNL, r.From, r.To, r.LineNumber, Type = r.RouteType!.Name, TypeNL = r.RouteType.NameNL })
+            .Select(r => new
+            {
+                r.Name, r.NameNL, r.From, r.To, r.LineNumber, Type = r.RouteType!.Name, TypeNL = r.RouteType.NameNL,
+                Km = r.OverrideDistance != null && r.OverrideDistance > 0 ? r.OverrideDistance.Value : r.CalculatedDistance
+            })
             .SingleOrDefaultAsync(cancellationToken)
             ?? throw new McpException($"Route {routeId} is not one of the user's routes. Use resolve with kind 'route' to find it; a line they have never ridden has to be imported in the app first.");
 
@@ -247,9 +244,17 @@ public class AddTripChange(
         }
 
         warnings.AddRange(await DuplicateWarningsAsync(userId, request, dutch, cancellationToken));
-        if (checkIn != null && !EndsMatch(route.From, route.To, checkIn))
+        if (checkIn != null)
         {
-            warnings.Add($"The check-in runs {checkIn.Transport?.Origin?.Name} → {checkIn.Transport?.Destination?.Name}, and the route's ends are {route.From} – {route.To}. Check it is the right route (the names can differ for the same station).");
+            if (!EndsMatch(route.From, route.To, checkIn))
+            {
+                warnings.Add($"The check-in runs {checkIn.Transport?.Origin?.Name} → {checkIn.Transport?.Destination?.Name}, and the route's ends are {route.From} – {route.To}. Check it is the right route (the names can differ for the same station).");
+            }
+            else if (RunsTheOtherWay(route.From, route.To, checkIn))
+            {
+                warnings.Add($"The route runs {route.From} → {route.To}, and the check-in the other way. Fine if the user keeps one route for both directions; if they keep one per direction, the other one is the right route.");
+            }
+            warnings.AddRange(CheckInWarnings(checkIn, route.LineNumber, route.Km));
         }
         var proposals = await ProposeStationsAsync(userId, request, cancellationToken);
         request.ProposedStations = proposals.Select(p => p.StationId).ToList();
@@ -294,8 +299,78 @@ public class AddTripChange(
         return (request, preview);
     }
 
+    /// <summary>A check-in still waiting in the inbox, by the id traewelling_inbox gave; refused when it is not waiting.</summary>
+    public async Task<(TrawellingTripDto CheckIn, TraewellingStatusKey Key)> WaitingCheckInAsync(int userId, string statusId, CancellationToken cancellationToken)
+    {
+        var stored = await traewelling.GetStoredCheckInAsync(userId, TraewellingStatusKey.Parse(statusId.Trim()), cancellationToken)
+            ?? throw new McpException(
+                $"Check-in {statusId} is not waiting in the Träwelling inbox: it may be imported or ignored already, or never have arrived. traewelling_inbox lists what is waiting.");
+        return (stored.Trip, TraewellingStatusKey.Of(stored.Row));
+    }
+
+    /// <summary>
+    /// What says a check-in was ridden on another line than the route: its line name against the
+    /// route's line number, and its distance against the route's — the route's km is what will count.
+    /// </summary>
+    public static List<string> CheckInWarnings(TrawellingTripDto checkIn, string? routeLine, double routeKm)
+    {
+        var warnings = new List<string>();
+        var line = checkIn.Transport?.LineName;
+        // Träwelling often gives only the kind of train ("Intercity", "Sprinter"): that names no line.
+        if (!string.IsNullOrWhiteSpace(line) && line.Any(char.IsDigit) && !string.IsNullOrWhiteSpace(routeLine) && !SameLine(line, routeLine))
+        {
+            warnings.Add($"The check-in is on {line.Trim()}, and the route's line number is {routeLine.Trim()}. Check it is the right route: another line between the same stations may be the one ridden.");
+        }
+        if (checkIn.Transport is { Distance: > 0 } transport && routeKm > 0)
+        {
+            var checkInKm = transport.Distance / 1000.0;
+            // Lines curve differently and Träwelling measures its own way: only a clear difference counts.
+            if (Math.Abs(routeKm - checkInKm) > Math.Max(3, 0.2 * checkInKm))
+            {
+                warnings.Add(
+                    $"The check-in covers {McpLookups.Km(checkInKm).ToString(CultureInfo.InvariantCulture)} km and the route is {McpLookups.Km(routeKm).ToString(CultureInfo.InvariantCulture)} km, which is what this trip will count. " +
+                    (routeKm > checkInKm
+                        ? "The route runs further than the ride: a route between the check-in's own stations (or a section of the line, prepare_import_route) fits better."
+                        : "The route is shorter than the ride: check the check-in's stations."));
+            }
+        }
+        return warnings;
+    }
+
+    /// <summary>
+    /// Whether two line names are the same line: "RE 5" and "RE5", or "12" and "Bus 12" (one side has
+    /// only the number). "ICE 240" and "IC 77" are not.
+    /// </summary>
+    public static bool SameLine(string a, string b)
+    {
+        static string Compact(string s) => new(s.ToLowerInvariant().Where(char.IsLetterOrDigit).ToArray());
+        static string Digits(string s) => new(s.Where(char.IsDigit).ToArray());
+        var (x, y) = (Compact(a), Compact(b));
+        if (x == y)
+        {
+            return true;
+        }
+        var (dx, dy) = (Digits(x), Digits(y));
+        if (dx.Length == 0 || dy.Length == 0)
+        {
+            // A kind of train without its number: "IC" and "IC 3500" (but not "IC" and "ICE 240").
+            static string Letters(string s) => new(s.Where(char.IsLetter).ToArray());
+            return (dx.Length == 0 && x == Letters(y)) || (dy.Length == 0 && y == Letters(x));
+        }
+        return dx == dy && (dx == x || dy == y);
+    }
+
+    /// <summary>Whether a check-in runs from a route's end to its start, and not also the route's own way (a loop).</summary>
+    public static bool RunsTheOtherWay(string? from, string? to, TrawellingTripDto checkIn)
+    {
+        var origin = checkIn.Transport?.Origin?.Name;
+        var destination = checkIn.Transport?.Destination?.Name;
+        bool Same(string? a, string? b) => !string.IsNullOrWhiteSpace(a) && !string.IsNullOrWhiteSpace(b) && TripTools.SameStationName(a, b);
+        return Same(from, destination) && Same(to, origin) && !(Same(from, origin) && Same(to, destination));
+    }
+
     /// <summary>Whether a check-in's two stations match a route's two ends by name, either way round.</summary>
-    private static bool EndsMatch(string? from, string? to, TrawellingTripDto checkIn)
+    public static bool EndsMatch(string? from, string? to, TrawellingTripDto checkIn)
     {
         var origin = checkIn.Transport?.Origin?.Name;
         var destination = checkIn.Transport?.Destination?.Name;
@@ -405,10 +480,15 @@ public class AddTripChange(
         if (thatDay.Count > 0)
         {
             DateTime? Departs(TrawellingTripDto t) => t.Transport?.Origin?.DepartureReal ?? t.Transport?.Origin?.DepartureScheduled;
-            // A check-in leaving within half an hour of this ride is very likely the same one.
-            var close = request.Start is { } start
-                ? thatDay.Where(t => Departs(t) is { } at && Math.Abs((at - start).TotalMinutes) <= 30).ToList()
-                : [];
+            DateTime? Arrives(TrawellingTripDto t) => t.Transport?.Destination?.ArrivalReal ?? t.Transport?.Destination?.ArrivalScheduled;
+            // A ride typed by hand: a check-in leaving within half an hour of it is very likely the
+            // same one. Importing a check-in: the others are separate check-ins, so only one at the
+            // same time (a ride checked into twice) is — the leg before a change of trains is not.
+            var close = request.Start is not { } start ? []
+                : request.TraewellingStatusId == null
+                    ? thatDay.Where(t => Departs(t) is { } at && Math.Abs((at - start).TotalMinutes) <= 30).ToList()
+                    : thatDay.Where(t => Departs(t) is { } at && Arrives(t) is { } until
+                        && at < (request.End ?? start.AddMinutes(1)) && start < until).ToList();
             string Describe(TrawellingTripDto t) =>
                 $"{t.Id}: {t.Transport?.LineName} {t.Transport?.Origin?.Name} → {t.Transport?.Destination?.Name} at {Departs(t):HH:mm}";
             if (close.Count > 0)
@@ -739,5 +819,22 @@ public class AddTripChange(
             return full;
         }
         throw new McpException($"'{field}' must be a clock time (HH:mm, on the trip's date) or YYYY-MM-DDTHH:mm, as the station clock showed it — no time zone; got '{value}'.");
+    }
+}
+
+/// <summary>A check-in's day and times as prepare_add_trip takes them, the real ones first: what the app's import fills in.</summary>
+public sealed record CheckInTimes(string? Date, string? Start, string? End, string? ScheduledStart, string? ScheduledEnd)
+{
+    public static CheckInTimes Of(TrawellingTripDto checkIn)
+    {
+        var origin = checkIn.Transport?.Origin;
+        var destination = checkIn.Transport?.Destination;
+        static string? Stamp(DateTime? at) => at?.ToString("yyyy-MM-dd'T'HH:mm", CultureInfo.InvariantCulture);
+        return new CheckInTimes(
+            McpLookups.Day(origin?.DepartureReal ?? origin?.DepartureScheduled),
+            Stamp(origin?.DepartureReal ?? origin?.DepartureScheduled),
+            Stamp(destination?.ArrivalReal ?? destination?.ArrivalScheduled),
+            Stamp(origin?.DepartureScheduled),
+            Stamp(destination?.ArrivalScheduled));
     }
 }

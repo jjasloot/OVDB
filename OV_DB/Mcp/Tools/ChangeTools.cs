@@ -172,7 +172,7 @@ public class ChangeTools(
         [Description("Where the user got off: an osm_stop_id from osm_line_stops.")] long? to_stop = null,
         [Description("Maps of the user's to put the route on (ids from get_profile). Default: their default map.")] int[]? maps = null,
         [Description("Import the line as OpenStreetMap had it on this day, YYYY-MM-DD — for a line that has changed or closed since. Slower.")] string? osm_date = null,
-        [Description("The ride itself, added to the new route in the same change: date (YYYY-MM-DD) and optionally start_time, end_time, scheduled_start_time, scheduled_end_time (HH:mm, station clock) and properties.")] TripInput? then_add_trip = null,
+        [Description("The ride itself, added to the new route in the same change: date (YYYY-MM-DD) and optionally start_time, end_time, scheduled_start_time, scheduled_end_time (HH:mm, station clock) and properties. For a Träwelling check-in, traewelling_status_id (from traewelling_inbox) instead of the date and times: they come from the check-in, and it leaves the inbox.")] TripInput? then_add_trip = null,
         CancellationToken cancellationToken = default)
     {
         var userId = lookups.Begin(user);

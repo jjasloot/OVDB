@@ -31,7 +31,8 @@ public class TraewellingTools(OVDBDatabaseContext dbContext, ITrawellingService 
         "trips yet (newest first) — a journey the user asks about may be here rather than in query_trips. kind 'conflicts': " +
         "imported trips whose check-in was edited or deleted on Träwelling afterwards. This reads what OVDB has stored; it " +
         "does not contact Träwelling, so it is as fresh as 'last_sync_utc'. With 'date', only the check-ins departing that " +
-        "day. To import an unimported check-in, prepare_add_trip with its status_id and the route it was ridden on; to ignore " +
+        "day. from_station_id and to_station_id are the OVDB stations at the check-in's stops, where OVDB has one (query_trips " +
+        "with filter stations [both] and stations_match 'all' finds the user's routes between them). To import an unimported check-in, prepare_add_trip with its status_id and the route it was ridden on; to ignore " +
         "one, or resolve a conflict, prepare_traewelling_action.")]
     public async Task<TraewellingInboxResult> TraewellingInbox(
         ClaimsPrincipal? user,
@@ -90,7 +91,13 @@ public class TraewellingTools(OVDBDatabaseContext dbContext, ITrawellingService 
             }
             result.Total = total;
             result.Unimported = stored.Select(CheckIn).ToList();
+            await AddStationsAsync(stored, result.Unimported, cancellationToken);
             result.Returned = result.Unimported.Count;
+            if (result.Total > result.Returned)
+            {
+                result.Note = (result.Note == null ? "" : result.Note + " ") +
+                    $"Showing the newest {result.Returned} of {result.Total}: raise limit (up to 100) for the rest.";
+            }
             if (unreadable > 0)
             {
                 result.Note = (result.Note == null ? "" : result.Note + " ") +
@@ -108,6 +115,64 @@ public class TraewellingTools(OVDBDatabaseContext dbContext, ITrawellingService 
             result.Returned = result.Conflicts.Count;
         }
         return result;
+    }
+
+    /// <summary>A Träwelling stop and an OVDB station are the same when they are this close…</summary>
+    public const double SameStationKm = 0.25;
+    /// <summary>…or, when the names agree too, this close (a big station's two ends, a bus stop by the station).</summary>
+    public const double SameNamedStationKm = 0.6;
+
+    /// <summary>
+    /// The OVDB station at each check-in's two stops, found by where Träwelling places them: so the
+    /// next call can use station ids (query_trips stations, station_history) without a resolve per name.
+    /// </summary>
+    private async Task AddStationsAsync(IReadOnlyList<TrawellingTripDto> trips, IReadOnlyList<InboxCheckIn> rows, CancellationToken cancellationToken)
+    {
+        var stops = trips.SelectMany(t => new[] { t.Transport?.Origin, t.Transport?.Destination })
+            .Where(s => s is { Latitude: not null, Longitude: not null })
+            .Select(s => s!)
+            .ToList();
+        if (stops.Count == 0)
+        {
+            return;
+        }
+        // One query per degree square the stops fall in: check-ins cluster, so that is a handful.
+        var nearby = new List<(int Id, string Name, double Lat, double Lng)>();
+        foreach (var cell in stops.Select(s => (Lat: Math.Floor(s.Latitude!.Value), Lng: Math.Floor(s.Longitude!.Value))).Distinct())
+        {
+            // A little over the edge, for a stop near a cell's border.
+            double south = cell.Lat - 0.01, north = cell.Lat + 1.01, west = cell.Lng - 0.02, east = cell.Lng + 1.02;
+            var found = await dbContext.Stations.AsNoTracking()
+                .Where(st => !st.Hidden && st.Lattitude >= south && st.Lattitude <= north && st.Longitude >= west && st.Longitude <= east)
+                .Select(st => new { st.Id, st.Name, st.Lattitude, st.Longitude })
+                .ToListAsync(cancellationToken);
+            nearby.AddRange(found.Select(st => (st.Id, st.Name ?? "", st.Lattitude, st.Longitude)));
+        }
+        nearby = nearby.DistinctBy(st => st.Id).ToList();
+
+        int? Match(TrawellingStopoverDto? stop)
+        {
+            if (stop is not { Latitude: { } lat, Longitude: { } lng })
+            {
+                return null;
+            }
+            var close = nearby
+                .Select(st => (st.Id, st.Name, Km: TripQueryService.Kilometres(lat, lng, st.Lat, st.Lng)))
+                .Where(st => st.Km <= SameNamedStationKm)
+                .OrderBy(st => st.Km)
+                .ToList();
+            var named = close.FirstOrDefault(st => !string.IsNullOrWhiteSpace(stop.Name) && TripTools.SameStationName(st.Name, stop.Name));
+            if (named.Name != null)
+            {
+                return named.Id;
+            }
+            return close.Count > 0 && close[0].Km <= SameStationKm ? close[0].Id : null;
+        }
+        for (var i = 0; i < rows.Count; i++)
+        {
+            rows[i].FromStationId = Match(trips[i].Transport?.Origin);
+            rows[i].ToStationId = Match(trips[i].Transport?.Destination);
+        }
     }
 
     public static InboxCheckIn CheckIn(TrawellingTripDto trip)
@@ -189,9 +254,12 @@ public sealed class InboxCheckIn
     public string? Line { get; set; }
     public string? Category { get; set; }
     public string? From { get; set; }
+    /// <summary>The OVDB station at the stop the check-in starts from, where there is one.</summary>
+    public int? FromStationId { get; set; }
     public string? Departure { get; set; }
     public string? DepartureScheduled { get; set; }
     public string? To { get; set; }
+    public int? ToStationId { get; set; }
     public string? Arrival { get; set; }
     public string? ArrivalScheduled { get; set; }
     public string? Operator { get; set; }

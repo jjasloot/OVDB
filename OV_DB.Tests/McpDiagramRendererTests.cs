@@ -217,6 +217,41 @@ public class McpDiagramRendererTests
         Assert.All(stations.Where(s => s.MustLabel), s => Assert.Contains(s.Name, labelled));
     }
 
+    // A label's halo hides the lines under it. A long name in the middle of a dense mesh would wipe
+    // out a whole stretch (it hid Prague, once): a station that may go unnamed then does.
+    [Fact]
+    public void ALabelThatWouldHideALotOfLinesIsLeftOff_UnlessTheStationMustBeNamed()
+    {
+        var mesh = Enumerable.Range(0, 100).Select(i => Line(Blue, (5.0, 51.5 + i * 0.01), (7.0, 51.5 + i * 0.01))).ToList();
+        var name = "Frankfurt (Main) Hauptbahnhof";
+
+        var optional = Render(mesh, [Station(name, 6.0, 52.0)], preview: "label-over-mesh");
+        var must = Render(mesh, [Station(name, 6.0, 52.0, must: true)]);
+        var open = Render([Line(Blue, (5.0, 51.5), (7.0, 51.5)), Line(Blue, (5.0, 52.5), (7.0, 52.5))], [Station(name, 6.0, 52.0)]);
+
+        Assert.DoesNotContain(optional.Labels, l => l.Station == name);
+        Assert.Contains(must.Labels, l => l.Station == name);
+        Assert.Contains(open.Labels, l => l.Station == name);
+    }
+
+    // The same over a city's cluster of stations with hardly a line drawn: a long name would sit on
+    // places the user has been.
+    [Fact]
+    public void ALabelThatWouldCoverSeveralStationsIsLeftOff_UnlessTheStationMustBeNamed()
+    {
+        var name = "Frankfurt (Main) Hauptbahnhof";
+        var cluster = (from column in Enumerable.Range(0, 21)
+                       from row in Enumerable.Range(0, 21)
+                       where !(column == 10 && row == 10)
+                       select Station($"S{column}-{row}", 5.8 + column * 0.02, 51.98 + row * 0.002, priority: 9)).ToList();
+
+        var optional = Render([], [Station(name, 6.0, 52.0, priority: 0), .. cluster], preview: "label-over-cluster");
+        var must = Render([], [Station(name, 6.0, 52.0, priority: 0, must: true), .. cluster]);
+
+        Assert.DoesNotContain(optional.Labels, l => l.Station == name);
+        Assert.Contains(must.Labels, l => l.Station == name);
+    }
+
     // An empty picture would be handed to the model as if it were an answer; the tool must be
     // able to tell "nothing to draw" from "drew it".
     [Fact]

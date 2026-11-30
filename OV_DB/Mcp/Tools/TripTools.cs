@@ -379,6 +379,11 @@ public class TripTools(TripQueryService trips, McpLookups lookups)
             row.Key = g.Key;
             row.Id = g.Id;
             row.Detail = g.Detail;
+            // A route group links to the route, so an example needs no resolve to be opened.
+            if (groupBy == "route" && g.Id is { } routeId)
+            {
+                row.Link = lookups.RouteLink(routeId);
+            }
             // A group of one trip is that trip: say which, so it needs no second call.
             if (g.Trips.Count == 1)
             {
@@ -578,6 +583,8 @@ public sealed class TripTotals
     public int? DepartureDelayTrips { get; set; }
     public double? AvgArrivalDelayMin { get; set; }
     public int? ArrivalDelayTrips { get; set; }
+    /// <summary>With group_by 'route': the route's page in the app.</summary>
+    public string? Link { get; set; }
     public double? MaxArrivalDelayMin { get; set; }
     public double? LateArrivalMinTotal { get; set; }
     public int? DistinctRoutes { get; set; }

@@ -54,6 +54,11 @@ public sealed class TripFilter
     public TripPropertyFilter[]? Properties { get; set; }
     [Description("'traewelling' for trips imported from Träwelling, 'manual' for the rest.")]
     public string? Source { get; set; }
+    [Description(
+        "Only trips missing all of these: 'operator' (no operator linked and none typed on the route — the '(no operator)' " +
+        "group), 'times' (no duration: a departure or arrival time is missing — what trips_without_duration counts), " +
+        "'route_type', 'line_number', 'country' (the route lies in no country). For finding gaps to fill.")]
+    public string[]? Lacks { get; set; }
 }
 
 public sealed class TripPointFilter
@@ -319,6 +324,24 @@ public class TripQueryService(OVDBDatabaseContext dbContext, IStationTripMatcher
             default:
                 throw new McpException("source must be 'traewelling' or 'manual'.");
         }
+        if (filter.Lacks is { Length: > 0 } lacks)
+        {
+            var missing = lacks.Select(l => (l ?? "").Trim().ToLowerInvariant()).Where(l => l.Length > 0).Distinct().ToList();
+            foreach (var what in missing)
+            {
+                query = what switch
+                {
+                    // As the operator grouping decides it: no operator linked, and no name typed on the route.
+                    "operator" => query.Where(ri => !ri.Route.Operators.Any() && (ri.Route.OperatingCompany == null || ri.Route.OperatingCompany.Trim() == "")),
+                    "times" => query.Where(ri => ri.DurationHours == null || ri.DurationHours <= 0),
+                    "route_type" => query.Where(ri => ri.Route.RouteTypeId == null),
+                    "line_number" => query.Where(ri => ri.Route.LineNumber == null || ri.Route.LineNumber.Trim() == ""),
+                    "country" => query.Where(ri => !ri.Route.Regions.Any(r => r.ParentRegionId == null)),
+                    _ => throw new McpException($"lacks takes 'operator', 'times', 'route_type', 'line_number' or 'country'; got '{what}'.")
+                };
+            }
+            applied["lacks"] = missing;
+        }
 
         var trips = await query
             .Select(ri => new TripRow
@@ -493,7 +516,7 @@ public class TripQueryService(OVDBDatabaseContext dbContext, IStationTripMatcher
     private static string Describe(TripRow trip) =>
         $"{McpLookups.Day(trip.Date)}: {trip.RouteName} (trip {trip.TripId})";
 
-    private static double Kilometres(double lat1, double lng1, double lat2, double lng2)
+    internal static double Kilometres(double lat1, double lng1, double lat2, double lng2)
     {
         double Radians(double degrees) => degrees * Math.PI / 180.0;
         var a = Math.Pow(Math.Sin(Radians(lat2 - lat1) / 2), 2)

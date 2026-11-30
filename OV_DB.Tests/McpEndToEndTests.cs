@@ -391,11 +391,18 @@ public class McpEndToEndTests
         var nearText = Assert.IsType<TextContentBlock>(Assert.Single(near.Messages).Content).Text;
         Assert.Contains("route_type 'train'", nearText);
         Assert.Contains("OVDB has no timetables", nearText);
+        // A tram stop has no visit record: that question is answered by lines ridden, never by "new stations".
+        var tram = await client.GetPromptAsync("new_stations_near", new Dictionary<string, object> { ["place"] = "Freiburg", ["mode"] = "tram" });
+        var tramText = Assert.IsType<TextContentBlock>(Assert.Single(tram.Messages).Content).Text;
+        Assert.Contains("route_type 'tram'", tramText);
+        Assert.Contains("never count its stops", tramText);
+        Assert.DoesNotContain("Sprinter", tramText);
+        Assert.Contains("OVDB has no timetables", tramText);
         Assert.IsAssignableFrom<ModelContextProtocol.McpException>(badYear);
 
         // A tool named in a prompt that the server does not have would send the model looking for it.
         var tools = ExpectedTools.Concat(WriteTools).ToHashSet();
-        string[] parameters = ["osm_relation_id", "station_id", "station_ids", "route_id", "route_type", "group_by", "show_properties", "min_count", "stations_match", "traewelling_status_id", "speed_kmh", "arrival_delay_min", "apply_times", "trips_without_duration", "line_number", "last_trip", "route_types", "then_add_trip"];
+        string[] parameters = ["osm_relation_id", "station_id", "station_ids", "route_id", "route_type", "group_by", "show_properties", "min_count", "stations_match", "traewelling_status_id", "speed_kmh", "arrival_delay_min", "apply_times", "trips_without_duration", "line_number", "last_trip", "route_types", "then_add_trip", "from_station_id", "to_station_id", "radius_m", "train_only"];
         foreach (var prompt in prompts)
         {
             var arguments = prompt.Name switch

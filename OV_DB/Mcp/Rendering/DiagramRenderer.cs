@@ -71,6 +71,17 @@ public sealed class DiagramRenderer(IFontLoader fontLoader) : IDiagramRenderer
     private const float HaloReach = 3.2f;
     private const float LabelMargin = 2f, CanvasEdge = 3f, LabelGap = 3f;
     private const float MaxLabelWidth = 240f;
+    /// <summary>
+    /// A label that is not a must may lie over lines in at most this share of its box: its halo
+    /// hides what is under it, and a long name over a dense spot (Prague, under "Frankfurt (Main)
+    /// Hauptbahnhof") would wipe out a whole stretch of the picture. Better then no label.
+    /// </summary>
+    private const float MaxCoveredShare = 0.2f;
+    /// <summary>
+    /// …nor over more than this many other stations: a long box that is mostly empty can still lie
+    /// on a city's whole cluster, and those are places the user has been.
+    /// </summary>
+    private const int MaxCoveredStations = 2;
     /// <summary>How far a label may move from its dot to get clear of the lines, with a leader drawn to it.</summary>
     private const float MaxLeaderReach = 60f;
 
@@ -465,6 +476,11 @@ public sealed class DiagramRenderer(IFontLoader fontLoader) : IDiagramRenderer
                     continue;
                 }
                 var crossings = scene.Occupancy.Count(box.Grow(1));
+                if (!must && (crossings > MaxCoveredShare * Occupancy.Cells(box.Grow(1))
+                    || scene.Nodes.Count(other => !ReferenceEquals(other, node) && box.Contains(other.X, other.Y)) > MaxCoveredStations))
+                {
+                    continue;
+                }
                 var cost = crossings + penalty;
                 if (cost < bestCost)
                 {
@@ -1128,6 +1144,11 @@ public sealed class DiagramRenderer(IFontLoader fontLoader) : IDiagramRenderer
                 }
             }
         }
+
+        /// <summary>How many cells a box spans: what <see cref="Count"/> can at most return for it.</summary>
+        public static int Cells(Box box) =>
+            ((int)MathF.Floor(box.Right / Cell) - (int)MathF.Floor(box.X / Cell) + 1) *
+            ((int)MathF.Floor(box.Bottom / Cell) - (int)MathF.Floor(box.Y / Cell) + 1);
 
         public int Count(Box box)
         {

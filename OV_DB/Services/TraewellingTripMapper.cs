@@ -201,6 +201,8 @@ namespace OV_DB.Services
                 return new TrawellingStopoverDto
                 {
                     Name = station.Name,
+                    Latitude = station.Latitude,
+                    Longitude = station.Longitude,
                     ArrivalScheduled = localArrivalScheduled,
                     DepartureScheduled = localDepartureScheduled,
                     ArrivalPlatformPlanned = stopover.ArrivalPlatformPlanned,

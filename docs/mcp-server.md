@@ -292,6 +292,9 @@ the workhorse.
   least that many trips while `total_groups` still counts them all.
 - More filters: `crosses_border_of` (a region: trips partly in it and partly in another
   country), `exclude_operators`, and a property filter with `missing: true` (trips without it).
+- `lacks` (`operator`, `times`, `route_type`, `line_number`, `country`): only the trips with that
+  gap, decided as the groupings decide it (`operator` is the '(no operator)' group, `times` is
+  what `trips_without_duration` counts). For finding what to fill in.
 
 **`places_passed(places)`** — up to 50 places (name, lat, lng, radius) at once: per place the
 user's trips whose route passes within the radius, with the first and last, through the
@@ -374,7 +377,11 @@ that is no OVDB station — OVDB only has railway stations). Input for `prepare_
 `TrawellingService`. It reads what OVDB has **stored** and never contacts Träwelling: the app's
 own list sweeps the API when stale and refetches rows it cannot parse, and a tool must not act
 on the user's Träwelling account as a side effect of a question. So the result carries
-`last_sync_utc`, and a stored check-in that cannot be read is counted, not repaired. (`alerts`
+`last_sync_utc`, and a stored check-in that cannot be read is counted, not repaired. Each
+check-in carries `from_station_id`/`to_station_id`: the OVDB station within 250 m of where
+Träwelling places the stop, or within 600 m when the names agree (one query per degree square
+the stops fall in). They save a `resolve` per station name. When `limit` cuts the list short,
+the note says how many are left out. (`alerts`
 was dropped: Träwelling's platform notices are a live call with the user's token and say
 nothing about the user's travel. The inbox has no route suggestions to pass on.)
 
@@ -394,9 +401,19 @@ preview says so) or `YYYY-MM-DDTHH:mm`. Saved through `RouteInstanceService`, th
   puts the check-in back in the inbox. (This is the `import` part of the Träwelling actions;
   the others are `prepare_traewelling_action`.)
 - Warnings name the check-ins: one departing within 30 minutes of the ride is named as probably
-  the same, with the advice to import it instead; others that day are counted in one line. A
+  the same, with the advice to import it instead; others that day are counted in one line. When
+  the ride is itself a check-in being imported, only another check-in overlapping it in time is
+  named (a ride checked into twice): the leg before a change of trains is not a duplicate. A
   ride also warns about any timed trip of the day it overlaps, on any route; an import with
   `then_add_trip` gets the same checks. A preview with no station proposals says why.
+- An import also warns when the check-in does not fit the route: its line name against the
+  route's line number ("RE 5" and "RE5", "12" and "Bus 12", "IC" and "IC 3500" are the same;
+  "ICE 240" and "IC 77" are not), and its km against the route's when they differ by more than
+  20% and 3 km — the route's km is what the trip counts, so a route that runs further than the
+  ride is the costly mistake. A check-in whose "line" has no number ("Intercity", "Sprinter":
+  Träwelling's usual line for an NS train) gets no line warning; it names a kind of train. One
+  that runs from the route's end to its start is named too, for users who keep a route per
+  direction.
 
 **Station visits, always confirmed.** The preview proposes the stations at the route's two
 ends (`VisitEvidence.RouteEndpoint`) as *got on/off*, each with its effect: `new`, or
@@ -417,7 +434,9 @@ the same path as `POST api/importer/addRoute`, including region assignment; unli
 importer, which puts the route on the default map and leaves the rest to the route editor, the
 type and the maps are set in the same change, so the route never sits half-configured.
 - `then_add_trip` (a date, optional times and properties) adds the first ride in the same
-  change — the usual case. Only then are station visits proposed, since a visit is dated from a
+  change — the usual case. With `traewelling_status_id` it imports that check-in instead, as
+  `prepare_add_trip` does: date and times from the check-in, the same fit warnings against the
+  section, and the check-in leaves the inbox (undo puts it back). Only then are station visits proposed, since a visit is dated from a
   trip: the section's two ends as *got on/off*, the OSM stops between as *stopped* (a calling
   pattern exists here, unlike for a plain trip), each only where it adds to the user's record,
   and never a station the user dismissed in the app's own suggestions.
@@ -518,7 +537,10 @@ at city scale. The bare diagram read well at country, province, city and journey
 - **Which get a label**, greedily by rank, as long as the label does not collide with one
   already placed (four candidate positions around the dot): got on/off (`EntryExit`, bold,
   open dot) first, then stations where several drawn routes meet, then the rest. At country
-  scale only the first two groups are labelled.
+  scale only the first two groups are labelled. A label's halo hides what is under it, so one
+  that need not be there is left off rather than lie over lines in more than a fifth of its box
+  or over more than two other stations: a long "Frankfurt (Main) Hauptbahnhof" once hid all of
+  Prague in a year picture.
 - **Journey:** stations carry their times ("Arnhem Centraal 09:51 / 10:01"), legs are numbered.
   The stations are the legs' ends; which end a leg was boarded at follows from the chain (you
   leave from where you arrived), so a single leg, or one that connects to nothing, gets names
@@ -551,23 +573,32 @@ short way. **Built** (`OV_DB/Mcp/Prompts/OvdbPrompts.cs`): only text, nothing re
 - `year_in_review(year?)` — totals against the year before (in one call; hours only when both
   years are about as complete), per month, type, country and operator, records, the most-ridden
   lines (by line number: per route splits each line into directions and old copies),
-  achievements (latest tier only, said so), and a picture.
-- `new_stations_near(place, mode?)` — the lines around a station or town, ranked by how many of
-  their stops the user has no visit at: *where*, not *when*. It was "plan a day out", reframed:
-  OVDB has no timetables, so the prompt forbids times, frequencies and connections and points to
-  the operator's planner. It keeps one relation per line, prefers stopping services, checks at
-  most five lines (the OSM lookup limit), counts a station shared by several lines once, and when
-  nothing near is new, lists the stations where the user only stopped instead.
+  achievements (latest tier only, said so), and a picture. A question about one kind of
+  transport ("on the rails") narrows every call to it.
+- `new_stations_near(place, mode?)` — the lines around a station or town: *where*, not *when*.
+  It was "plan a day out", reframed: OVDB has no timetables, so the prompt forbids times,
+  frequencies and connections and points to the operator's planner. It takes a town's main
+  station even when `resolve` lists it lower, asking only when two towns fit. For trains it ranks
+  lines by how many of their stations the user has no visit at: one relation per line, stopping
+  services first, at most five lines (the OSM lookup limit), a station shared by lines counted
+  once, and when nothing near is new, the stations where the user only stopped. For trams, buses
+  and the like the text is another one: their stops have no visit record, so it asks which lines
+  the user has not ridden (`query_trips` near the station) and ranks those by stops.
 - `triage_traewelling_inbox(date?)` — one table of proposals first (import onto which route,
   import a new route, ignore; per conflict apply times, re-import or dismiss), then each change
   prepared, previewed and applied one at a time on the user's yes. The route is found with
-  `resolve` ('<from> => <to>'), keeping only routes with those two ends and about the check-in's
-  km — matching by stations also finds long routes that merely pass both. A new route is
-  imported without `then_add_trip` and the check-in added onto it after, so it leaves the inbox.
-- `find_incomplete_data` — counts the '(no type)', '(no operator) · <type>' and '(no country)'
-  groups (walks and bike rides apart: they have no operator by nature), shows per year where
-  times are missing, names the routes (`sort 'key'`, `order 'desc'` puts those groups first),
-  lists trips missing a property, and near-duplicate property keys. It fixes properties with
+  `resolve` ('<from> => <to>', then the more distinctive stop alone, then '<line>: '), keeping
+  only routes with those two ends in that order and about the check-in's km — matching by
+  stations also finds long routes that merely pass both — and preferring the line number, then
+  the operator, then the latest trip. A new line is looked up in OpenStreetMap only when its turn
+  comes (by ref, operator and type: a station search at a hub lists only part of its bus lines),
+  and imported with the check-in in `then_add_trip`, so route and trip are one change.
+- `find_incomplete_data` — counts each gap with `lacks` (operator, type, country) grouped by
+  route type (walks and bike rides apart: they have no operator by nature), shows per year where
+  times and line numbers are missing, names the routes with a gap (`lacks`, grouped by route,
+  each with its link), lists trips missing a property (a related property, such as a locomotive
+  next to a vehicle type, filtered out), and near-duplicate property keys. "Mainly the trains"
+  narrows every call. It fixes properties with
   `prepare_edit_trips`, proposing a value only when every comparable trip agrees (a vehicle type
   differs per ride), and links to the app for the rest.
 A prompt with no write tools behind it (a read-only token) only reports. A test checks that every
@@ -578,9 +609,23 @@ the restored copy (six runs). The texts above are the result: the first versions
 year review (`limit 10` dropped November, December and a country), counted walks as missing an
 operator, let the model guess a vehicle type from a 44/7/1 split, missed part of a 23-item inbox
 (the tool's default limit is 20), and matched check-ins to routes that only pass both stations.
-Server-side ideas from that test, not built: station ids in `traewelling_inbox` rows; a warning
-in `prepare_add_trip` when the check-in's line or km differs from the route's; a
-`traewelling_status_id` in `then_add_trip`; filters for "no operator" and "no times".
+Four server-side changes followed from that test and are built: station ids in
+`traewelling_inbox` rows; the line and km warnings on a check-in import; `traewelling_status_id`
+in `then_add_trip`; and the `lacks` filter.
+
+**Tested again 2026-11-30** with the requests reworded (2024, Deventer, Freiburg by tram, one
+inbox day, "mainly the trains"). The four changes held. It found: step 2 of
+`find_incomplete_data` grouped by operator and type into 414 groups, so the 17 real gaps fell
+past the first 50 and the prompt concluded there were none; the tram run counted every tram
+stop as a "new station"; the line warning fired on 7 of 9 train imports for "Intercity"; the
+year picture lost Prague under a label; and the triage's OSM step failed at hubs and at stops
+without a station. All fixed as described above, plus a direction warning, a note when the inbox
+is cut short, and a link on each `group_by 'route'` group.
+
+Not built: an `offset` for `traewelling_inbox`; route ids on '+' groups; per-tier achievement
+dates; a compact `get_profile`; ranking a town's main station first in `resolve`, and keeping its
+"rebuilding the station index" hint when a page hint is also given; merging a line's
+per-platform duplicate stops in `osm_line_stops`.
 
 ## 9. Groundwork in the existing code
 
