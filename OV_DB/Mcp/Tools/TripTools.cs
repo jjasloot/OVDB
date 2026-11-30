@@ -48,7 +48,7 @@ public class TripTools(TripQueryService trips, McpLookups lookups)
     public async Task<TripQueryResult> QueryTrips(
         ClaimsPrincipal? user,
         [Description("Which trips. Leave out for all of the user's trips.")] TripFilter? filter = null,
-        [Description("Total per group instead of listing trips: year, month, day, weekday, hour (of departure), route_type, operator, country, region, route, line_number, map, station (the stations at the ends of each trip's route — a trip counts at both), or 'property:<key>' for the values of one of the user's trip properties (e.g. 'property:Materieel').")] string? group_by = null,
+        [Description("Total per group instead of listing trips: year, month, day, weekday, hour (of departure), route_type, operator, country, region, route, line_number, map, station (the stations at the ends of each trip's route — a trip counts at both), or 'property:<key>' for the values of one of the user's trip properties (e.g. 'property:Materieel'). Two at once joined by '+', one group per pair: 'operator+year', 'property:Voertuig nummer+property:Voertuig type'.")] string? group_by = null,
         [Description("With group_by, what to total: count, km, hours, avg_speed_kmh, avg_departure_delay_min, avg_arrival_delay_min, max_arrival_delay_min, late_arrival_min_total (minutes late added up, early arrivals not subtracted), distinct_routes. Default: count, km, hours. Delays are minutes late against the timetable (negative = early), over the trips that have both times.")] string[]? metrics = null,
         [Description("Listing trips: 'newest' (default), 'oldest', 'longest', 'shortest', or km, hours, speed_kmh, arrival_delay_min, departure_delay_min (largest first unless order is 'asc'; trips without the value come last). With group_by: 'key' (default for time groupings) or a metric name (default: count).")] string? sort = null,
         [Description("'desc' (largest first, the default for a metric) or 'asc' (smallest first: the slowest, the least delayed, the earliest).")] string? order = null,
@@ -85,14 +85,35 @@ public class TripTools(TripQueryService trips, McpLookups lookups)
         }
         else
         {
-            // A property key keeps its case: it is matched exactly, as the user wrote it.
-            var grouping = group_by.Trim();
-            grouping = grouping.StartsWith(TripQueryService.PropertyGroupPrefix, StringComparison.OrdinalIgnoreCase)
-                ? TripQueryService.PropertyGroupPrefix + grouping[TripQueryService.PropertyGroupPrefix.Length..].Trim()
-                : grouping.ToLowerInvariant();
+            // A property key keeps its case: it is matched exactly, as the user wrote it. Per key, for two.
+            var grouping = string.Join("+", group_by.Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .Select(TripQueryService.Normalise));
             await GroupAsync(result, set, grouping, metrics, sort, direction, skip, max, userId, dutch, cancellationToken, min_count);
         }
         return result;
+    }
+
+    [McpServerTool(Name = "places_passed", Title = "Places the user's trips passed", ReadOnly = true, Idempotent = true, OpenWorld = false)]
+    [Description(
+        "For up to 50 places at once — viaducts, tunnels, bridges, borders, summits, anything with coordinates — whether the " +
+        "user's trips passed them: per place the number of trips whose route runs within radius_m (default 300), with the first " +
+        "and last. That a route passes a point is from its geometry; that the user rode that part of the route is assumed. " +
+        "Where no trip passes, 'nearest_route_km' says how close the user's routes come and 'nearest_station' names the closest " +
+        "station: a route 0.5 km away usually means the coordinates are slightly off, not that the user was never there — check " +
+        "them before answering \"never\". For one place with its trips listed, use query_trips with filter.near.")]
+    public async Task<PlacesPassedResult> PlacesPassed(
+        ClaimsPrincipal? user,
+        [Description("The places: name, lat, lng and optionally radius_m.")] PlacePoint[] places,
+        CancellationToken cancellationToken = default)
+    {
+        var userId = lookups.Begin(user);
+        var found = await trips.PlacesPassedAsync(userId, places ?? [], cancellationToken);
+        return new PlacesPassedResult
+        {
+            Places = found,
+            Passed = found.Count(p => p.Trips > 0),
+            Note = "Passing is from route geometry simplified to about 50 m; within the radius counts, whether or not the train stopped."
+        };
     }
 
     public const int MaxJourneyTrips = 50;
@@ -507,6 +528,14 @@ public class TripTools(TripQueryService trips, McpLookups lookups)
 
     private static string? NullIfEmpty(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
     private static double? Round(double? minutes) => minutes is { } value ? Math.Round(value, 1) : null;
+}
+
+public sealed class PlacesPassedResult
+{
+    public List<PlacePassed> Places { get; set; } = [];
+    /// <summary>How many of the places at least one trip passed.</summary>
+    public int Passed { get; set; }
+    public string? Note { get; set; }
 }
 
 public sealed class TripQueryResult

@@ -36,6 +36,8 @@ public sealed class TripFilter
     public int[]? Regions { get; set; }
     [Description("'any' (default): in at least one of the regions. 'all': in every one of them — e.g. trips that crossed from Germany into Czechia.")]
     public string? RegionsMatch { get; set; }
+    [Description("A region id (a country, or a region in one): trips whose route lies partly in it and partly in another country — the trips that crossed its country's border, from anywhere.")]
+    public int? CrossesBorderOf { get; set; }
     [Description("Station ids (from resolve, kind 'station'), at most 20: trips whose route starts, ends or passes within 300 m of one of them. Each trip then says how it is tied to the station.")]
     public int[]? Stations { get; set; }
     [Description("'any' (default): reaching at least one of the stations. 'all': reaching every one — two stations give the trips between them (or through both).")]
@@ -62,6 +64,33 @@ public sealed class TripPointFilter
     public double Lng { get; set; }
     [Description("How close the route must pass, in metres. Default 300, at most 5000.")]
     public double? RadiusM { get; set; }
+}
+
+public sealed class PlacePoint
+{
+    [Description("What the place is, to recognise it in the answer: \"Landwasser Viaduct\".")]
+    public string? Name { get; set; }
+    [Description("Latitude, WGS 84.")]
+    public double Lat { get; set; }
+    [Description("Longitude, WGS 84.")]
+    public double Lng { get; set; }
+    [Description("How close a route must pass, in metres. Default 300, at most 5000.")]
+    public double? RadiusM { get; set; }
+}
+
+public sealed class PlacePassed
+{
+    public string Name { get; set; } = "";
+    public double RadiusM { get; set; }
+    /// <summary>The user's trips whose route passes within the radius.</summary>
+    public int Trips { get; set; }
+    public int? Routes { get; set; }
+    public string? First { get; set; }
+    public string? Last { get; set; }
+    /// <summary>When no trip passes: how far the nearest of the user's routes is, in km (within 25 km).</summary>
+    public double? NearestRouteKm { get; set; }
+    /// <summary>When no trip passes: the nearest station, to check the coordinates against.</summary>
+    public string? NearestStation { get; set; }
 }
 
 public sealed class TripPropertyFilter
@@ -324,6 +353,31 @@ public class TripQueryService(OVDBDatabaseContext dbContext, IStationTripMatcher
         {
             trips = trips.Where(t => days.Contains(t.Date.Date)).ToList();
         }
+        if (filter.CrossesBorderOf is { } borderOf)
+        {
+            var hierarchy = await dbContext.Regions.AsNoTracking().Select(r => new { r.Id, r.ParentRegionId }).ToDictionaryAsync(r => r.Id, r => r.ParentRegionId, cancellationToken);
+            if (!hierarchy.ContainsKey(borderOf))
+            {
+                throw new McpException($"Unknown region id {borderOf}. Use resolve with kind 'region' to find it.");
+            }
+            int CountryOf(int id)
+            {
+                for (var guard = 0; hierarchy.TryGetValue(id, out var parent) && parent is { } up && guard < 10; guard++)
+                {
+                    id = up;
+                }
+                return id;
+            }
+            var country = CountryOf(borderOf);
+            var byRoute = await RouteRegionsAsync(userId, cancellationToken);
+            trips = trips.Where(t =>
+            {
+                var routeRegions = byRoute[t.RouteId].ToList();
+                return routeRegions.Contains(borderOf)
+                    && routeRegions.Any(id => hierarchy.TryGetValue(id, out var parent) && parent == null && id != country);
+            }).ToList();
+            applied["crosses_border_of"] = borderOf;
+        }
         if (filter.MinKm is { } minKm)
         {
             trips = trips.Where(t => t.DistanceKm >= minKm).ToList();
@@ -368,6 +422,83 @@ public class TripQueryService(OVDBDatabaseContext dbContext, IStationTripMatcher
         var set = new TripSet { Trips = trips, Applied = applied, StationMatches = stationMatches };
         set.Notes.AddRange(notes);
         return set;
+    }
+
+    public const int MaxPlaces = 50;
+
+    /// <summary>
+    /// For each place, the user's trips whose route passes within its radius. Where none does, how
+    /// far the nearest of the user's routes is, so a place given a little off the line is told apart
+    /// from one the user never came near.
+    /// </summary>
+    public async Task<List<PlacePassed>> PlacesPassedAsync(int userId, IReadOnlyList<PlacePoint> places, CancellationToken cancellationToken)
+    {
+        if (places.Count == 0 || places.Count > MaxPlaces)
+        {
+            throw new McpException($"Give between 1 and {MaxPlaces} places.");
+        }
+        foreach (var place in places)
+        {
+            if (place.Lat is < -90 or > 90 || place.Lng is < -180 or > 180)
+            {
+                throw new McpException($"'{place.Name}' needs lat between -90 and 90 and lng between -180 and 180.");
+            }
+            if (place.RadiusM is <= 0 or > MaxNearMetres)
+            {
+                throw new McpException($"radius_m must be between 1 and {MaxNearMetres:0}.");
+            }
+        }
+        await StationEvidence.EnsureIndexAsync(matcher, warmupQueue, userId, cancellationToken);
+        var all = (await LoadAsync(userId, null, cancellationToken)).Trips;
+        var byRoute = all.ToLookup(t => t.RouteId);
+
+        var result = new List<PlacePassed>();
+        foreach (var place in places)
+        {
+            var radius = place.RadiusM ?? 300;
+            var passing = await matcher.FindRoutesNearAsync(place.Lat, place.Lng, radius, cancellationToken);
+            var trips = passing.Keys.SelectMany(id => byRoute[id]).OrderBy(t => t.Date).ThenBy(t => t.Start ?? t.Date).ToList();
+            var item = new PlacePassed
+            {
+                Name = string.IsNullOrWhiteSpace(place.Name) ? $"{place.Lat:0.#####}, {place.Lng:0.#####}" : place.Name.Trim(),
+                RadiusM = radius,
+                Trips = trips.Count,
+                First = trips.Count > 0 ? Describe(trips[0]) : null,
+                Last = trips.Count > 1 ? Describe(trips[^1]) : null,
+                Routes = trips.Count > 0 ? trips.Select(t => t.RouteId).Distinct().Count() : null
+            };
+            if (trips.Count == 0)
+            {
+                // How close the user's own routes come: within a few hundred metres usually means
+                // the point is slightly off the line rather than never visited.
+                var wide = await matcher.FindRoutesNearAsync(place.Lat, place.Lng, 25_000, cancellationToken);
+                var nearest = wide.Where(pair => byRoute[pair.Key].Any()).OrderBy(pair => pair.Value).FirstOrDefault();
+                item.NearestRouteKm = nearest.Key == 0 ? null : Math.Round(nearest.Value / 1000.0, 2);
+                var box = 0.25;
+                var stations = await dbContext.Stations.AsNoTracking()
+                    .Where(st => !st.Hidden && st.Lattitude > place.Lat - box && st.Lattitude < place.Lat + box && st.Longitude > place.Lng - box * 1.6 && st.Longitude < place.Lng + box * 1.6)
+                    .Select(st => new { st.Name, st.Lattitude, st.Longitude })
+                    .ToListAsync(cancellationToken);
+                var station = stations
+                    .Select(st => (st.Name, Km: Kilometres(place.Lat, place.Lng, st.Lattitude, st.Longitude)))
+                    .OrderBy(st => st.Km)
+                    .FirstOrDefault();
+                item.NearestStation = station.Name == null ? null : $"{station.Name} ({station.Km:0.0} km)";
+            }
+            result.Add(item);
+        }
+        return result;
+    }
+
+    private static string Describe(TripRow trip) =>
+        $"{McpLookups.Day(trip.Date)}: {trip.RouteName} (trip {trip.TripId})";
+
+    private static double Kilometres(double lat1, double lng1, double lat2, double lng2)
+    {
+        double Radians(double degrees) => degrees * Math.PI / 180.0;
+        var a = Math.Pow(Math.Sin(Radians(lat2 - lat1) / 2), 2)
+            + Math.Cos(Radians(lat1)) * Math.Cos(Radians(lat2)) * Math.Pow(Math.Sin(Radians(lng2 - lng1) / 2), 2);
+        return 2 * 6371.0 * Math.Asin(Math.Sqrt(a));
     }
 
     private static string Match(string? value, string field) => (value?.Trim().ToLowerInvariant()) switch
@@ -430,6 +561,33 @@ public class TripQueryService(OVDBDatabaseContext dbContext, IStationTripMatcher
     /// </summary>
     public async Task<TripGrouping> GroupAsync(int userId, IReadOnlyList<TripRow> trips, string groupBy, bool dutch, RegionIndex regions, CancellationToken cancellationToken)
     {
+        // Two keys at once, "property:Voertuig nummer+property:Voertuig type": one group per pair.
+        var parts = groupBy.Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (parts.Length > 2)
+        {
+            throw new McpException("group_by takes at most two keys joined by '+', e.g. 'operator+year'.");
+        }
+        if (parts.Length == 2)
+        {
+            var (first, firstNote) = await KeysForAsync(userId, trips, Normalise(parts[0]), dutch, regions, cancellationToken);
+            var (second, secondNote) = await KeysForAsync(userId, trips, Normalise(parts[1]), dutch, regions, cancellationToken);
+            return Collect(trips,
+                t => first(t).SelectMany(a => second(t).Select(b => ($"{a.Key} · {b.Key}", (int?)null, (string?)null))),
+                string.Join(" ", new[] { firstNote, secondNote }.Where(n => n != null)) is { Length: > 0 } note ? note : null);
+        }
+        var (keysOf, overlapNote) = await KeysForAsync(userId, trips, groupBy, dutch, regions, cancellationToken);
+        return Collect(trips, keysOf, overlapNote);
+    }
+
+    /// <summary>A grouping's name as the tools take it: a property key keeps its case, the rest is lower case.</summary>
+    public static string Normalise(string groupBy) =>
+        groupBy.StartsWith(PropertyGroupPrefix, StringComparison.OrdinalIgnoreCase)
+            ? PropertyGroupPrefix + groupBy[PropertyGroupPrefix.Length..].Trim()
+            : groupBy.Trim().ToLowerInvariant();
+
+    private async Task<(Func<TripRow, IEnumerable<(string Key, int? Id, string? Detail)>> KeysOf, string? OverlapNote)> KeysForAsync(
+        int userId, IReadOnlyList<TripRow> trips, string groupBy, bool dutch, RegionIndex regions, CancellationToken cancellationToken)
+    {
         Func<TripRow, IEnumerable<(string Key, int? Id, string? Detail)>> keysOf;
         string? overlapNote = null;
 
@@ -445,7 +603,7 @@ public class TripQueryService(OVDBDatabaseContext dbContext, IStationTripMatcher
                 ? list.Distinct(StringComparer.OrdinalIgnoreCase).Select(v => (v, (int?)null, (string?)null))
                 : [("(not set)", null, null)];
             overlapNote = "A trip with this property set more than once counts under each value.";
-            return Collect(trips, keysOf, overlapNote);
+            return (keysOf, overlapNote);
         }
 
         switch (groupBy)
@@ -543,10 +701,10 @@ public class TripQueryService(OVDBDatabaseContext dbContext, IStationTripMatcher
                 break;
             }
             default:
-                throw new McpException($"group_by must be one of: {string.Join(", ", GroupKeys)}.");
+                throw new McpException($"group_by must be one of: {string.Join(", ", GroupKeys)}, or two of them joined by '+'.");
         }
 
-        return Collect(trips, keysOf, overlapNote);
+        return (keysOf, overlapNote);
     }
 
     public const string PropertyGroupPrefix = "property:";

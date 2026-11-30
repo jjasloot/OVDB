@@ -467,8 +467,10 @@ internal sealed record ChangeRig(ChangeTools Tools, OVDBDatabaseContext Context,
         var changes = new McpChangeService(context, clock);
         var addTrip = new AddTripChange(context, new RouteInstanceService(context, timezone), new StationVisitService(context, timezone), matcher, Traewelling(context), lookups);
         var importRoute = new ImportRouteChange(context, reader, new RouteImportService(context, Mock.Of<IRouteRegionsService>()), addTrip, lookups);
+        var markVisit = new MarkVisitChange(context, new StationVisitService(context, timezone), matcher, new MatcherWarmupQueue(), addTrip, lookups);
+        var editTrips = new EditTripsChange(context, new RouteInstanceService(context, timezone), addTrip, lookups);
         var diagrams = new OV_DB.Mcp.Rendering.DiagramDataService(context, new TripQueryService(context, matcher, new MatcherWarmupQueue()), matcher, new MatcherWarmupQueue(), reader);
-        return new ChangeRig(new ChangeTools(changes, addTrip, importRoute, diagrams, new BlankPicture(), lookups), context, clock, overpass);
+        return new ChangeRig(new ChangeTools(changes, addTrip, importRoute, markVisit, editTrips, diagrams, new BlankPicture(), lookups), context, clock, overpass);
     }
 }
 
@@ -780,5 +782,134 @@ public class McpCheckInImportTests
         Assert.Contains(prepared.Warnings, w => w.StartsWith("Trip 1 on Utrecht – Arnhem (09:02–09:38"));
         // OVDB's own station names in the stop list.
         Assert.Contains("Lichtenvoorde-Groenlo", prepared.Details["stops"]);
+    }
+}
+
+/// <summary>Marking a station visited without a trip, and changing the properties of trips the user has.</summary>
+public class McpMarkVisitAndEditTests
+{
+    private static Task<PreparedChange> MarkAsync(Rig rig, int station, string level, int? trip = null, string date = null) =>
+        rig.Tools.PrepareMarkVisit(As(Me), station, level, trip, date);
+
+    private static Task<AppliedChange> ApplyAsync(Rig rig, string changeId) => rig.Tools.ApplyChange(As(Me), null, null, changeId);
+
+    private static Task<OVDB_database.Models.StationVisit> VisitAsync(Rig rig, int station) =>
+        rig.Context.StationVisits.AsNoTracking().SingleOrDefaultAsync(v => v.UserId == Me && v.StationId == station);
+
+    [Fact]
+    public async Task AStationIsMarkedFromATrip_ThroughTheVisitService_AndUndoRemovesIt()
+    {
+        var rig = await ChangeRig.SetUpAsync();
+
+        var prepared = await MarkAsync(rig, 7, "got_on_off", trip: 6);
+        Assert.Null(await VisitAsync(rig, 7));
+        await ApplyAsync(rig, prepared.ChangeId);
+        var marked = await VisitAsync(rig, 7);
+        var undone = await rig.Tools.UndoChange(As(Me), prepared.ChangeId);
+
+        Assert.Equal("Mark Oberhausen Hbf as got on or off, first on 2025-06-14.", prepared.Summary);
+        Assert.Equal("new visit", prepared.Details["effect"]);
+        Assert.Contains("trip 6", prepared.Details["dated_from"]);
+        Assert.Equal(new DateTime(2025, 6, 14), marked.FirstEntryExitDate);
+        Assert.Equal(6, marked.FirstEntryExitRouteInstanceId);
+        Assert.Equal(StationVisitSource.Assistant, marked.Source);
+        Assert.Contains("removed again", undone.Message);
+        Assert.Null(await VisitAsync(rig, 7));
+    }
+
+    [Fact]
+    public async Task MarkingRaisesALevelOrAnEarlierDate_AndUndoPutsTheOldOneBack()
+    {
+        var rig = await ChangeRig.SetUpAsync();
+
+        // Dieren: a train stopped there on 2025-05-03; now the user says they got off there.
+        var prepared = await MarkAsync(rig, Dieren, "got_on_off");
+        await ApplyAsync(rig, prepared.ChangeId);
+        var raised = await VisitAsync(rig, Dieren);
+        await rig.Tools.UndoChange(As(Me), prepared.ChangeId);
+        var back = await VisitAsync(rig, Dieren);
+
+        Assert.Contains("raises the visit from stopped to got_on_off", prepared.Details["effect"]);
+        Assert.Equal(new DateTime(2025, 5, 3), raised.FirstEntryExitDate);
+        Assert.Null(back.FirstEntryExitDate);
+        Assert.Equal(new DateTime(2025, 5, 3), back.FirstStoppedDate);
+    }
+
+    [Fact]
+    public async Task MarkingNeverLowersOrMovesLater_AndSaysSoBeforeAnythingIsStored()
+    {
+        var rig = await ChangeRig.SetUpAsync();
+
+        var later = await Assert.ThrowsAsync<McpException>(() => MarkAsync(rig, Arnhem, "stopped", date: "2026-01-01"));
+        // Utrecht Centraal is marked but undated: without a date there is nothing to add.
+        var undated = await Assert.ThrowsAsync<McpException>(() => MarkAsync(rig, 5, "got_on_off"));
+        var badLevel = await Assert.ThrowsAsync<McpException>(() => MarkAsync(rig, 7, "visited"));
+        var both = await Assert.ThrowsAsync<McpException>(() => MarkAsync(rig, 7, "stopped", trip: 6, date: "2025-06-14"));
+        var theirs = await Assert.ThrowsAsync<McpException>(() => MarkAsync(rig, 7, "stopped", trip: 90));
+
+        Assert.Contains("Nothing would change", later.Message);
+        Assert.Contains("Nothing would change", undated.Message);
+        Assert.Contains("got_on_off", badLevel.Message);
+        Assert.Contains("not both", both.Message);
+        Assert.Contains("not one of the user's trips", theirs.Message);
+        Assert.Empty(rig.Context.McpChanges);
+    }
+
+    [Fact]
+    public async Task WithoutADateItNamesATripThatCouldDateIt_AndWarnsAboutATripThatDoesNotReachTheStation()
+    {
+        var rig = await ChangeRig.SetUpAsync();
+
+        var undated = await MarkAsync(rig, 7, "got_on_off");
+        var wrongTrip = await MarkAsync(rig, Hengelo, "stopped", trip: 1);
+
+        Assert.Contains(undated.Warnings, w => w.Contains("trip 6 on 2025-06-14"));
+        Assert.EndsWith(", undated.", undated.Summary);
+        Assert.Contains(wrongTrip.Warnings, w => w.Contains("does not start, end or pass within 300 m of Hengelo"));
+    }
+
+    [Fact]
+    public async Task PropertiesAreSetOnSeveralTrips_PerTripPreview_AndUndone()
+    {
+        var rig = await ChangeRig.SetUpAsync();
+
+        var prepared = await rig.Tools.PrepareEditTrips(As(Me), [4, 5, 1], [new TripPropertyInput { Key = "Materieel", Value = "LINT" }]);
+        await ApplyAsync(rig, prepared.ChangeId);
+        string Value(int trip) => rig.Context.RouteInstanceProperties.AsNoTracking().Single(p => p.RouteInstanceId == trip && p.Key == "Materieel").Value;
+        var afterApply = (Value(1), Value(4), Value(5));
+        var undone = await rig.Tools.UndoChange(As(Me), prepared.ChangeId);
+
+        Assert.Equal("Change the properties of 3 trips: set Materieel = LINT.", prepared.Summary);
+        Assert.Contains(prepared.Details.Values, line => line.StartsWith("trip 1 ") && line.Contains("Materieel: VIRM → LINT"));
+        Assert.Contains(prepared.Details.Values, line => line.StartsWith("trip 4 ") && line.Contains("+Materieel: LINT"));
+        Assert.Equal(("LINT", "LINT", "LINT"), afterApply);
+        // The other property of trip 1 and its maps are untouched.
+        Assert.True(rig.Context.RouteInstanceProperties.AsNoTracking().Single(p => p.RouteInstanceId == 1 && p.Key == "Raamplaats").Bool);
+        Assert.Contains("back as they were", undone.Message);
+        Assert.Equal("VIRM", Value(1));
+        Assert.False(rig.Context.RouteInstanceProperties.Any(p => p.RouteInstanceId == 4 && p.Key == "Materieel"));
+    }
+
+    [Fact]
+    public async Task EditsWarnAboutNewKeys_RefuseNoChange_AndUndoRefusesAfterAnAppEdit()
+    {
+        var rig = await ChangeRig.SetUpAsync();
+
+        var newKey = await rig.Tools.PrepareEditTrips(As(Me), [4], [new TripPropertyInput { Key = "materieel", Value = "LINT" }]);
+        var nothing = await Assert.ThrowsAsync<McpException>(() => rig.Tools.PrepareEditTrips(As(Me), [1], [new TripPropertyInput { Key = "Materieel", Value = "VIRM" }]));
+        var foreign = await Assert.ThrowsAsync<McpException>(() => rig.Tools.PrepareEditTrips(As(Me), [90], null, ["Materieel"]));
+
+        var removal = await rig.Tools.PrepareEditTrips(As(Me), [1], null, ["Raamplaats"]);
+        await ApplyAsync(rig, removal.ChangeId);
+        var trip = await rig.Context.RouteInstances.SingleAsync(ri => ri.RouteInstanceId == 1);
+        trip.EndTime = trip.EndTime!.Value.AddMinutes(2);
+        await rig.Context.SaveChangesAsync();
+        var refused = await Assert.ThrowsAsync<McpException>(() => rig.Tools.UndoChange(As(Me), removal.ChangeId));
+
+        Assert.Contains(newKey.Warnings, w => w.Contains("'materieel' is a new property key") && w.Contains("they already use 'Materieel'"));
+        Assert.Contains("Nothing would change", nothing.Message);
+        Assert.Contains("Not trips of this user: 90", foreign.Message);
+        Assert.Equal("Change the properties of 1 trip: remove Raamplaats.", removal.Summary);
+        Assert.Contains("edited after this change", refused.Message);
     }
 }

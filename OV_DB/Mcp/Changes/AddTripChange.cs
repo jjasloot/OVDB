@@ -597,29 +597,7 @@ public class AddTripChange(
     {
         foreach (var visit in result.Visits)
         {
-            var current = await stationVisits.GetAsync(userId, visit.StationId, cancellationToken);
-            if (current == null)
-            {
-                continue;
-            }
-            if (visit.WasNew || visit.Before == null)
-            {
-                await stationVisits.UnmarkAsync(userId, visit.StationId, cancellationToken);
-                continue;
-            }
-            var before = visit.Before;
-            await stationVisits.SetDatesAsync(userId, visit.StationId, new StationVisitDates
-            {
-                FirstStoppedDate = before.FirstStoppedDate,
-                FirstStoppedRouteInstanceId = await StillThereAsync(userId, before.FirstStoppedTripId, cancellationToken),
-                FirstEntryExitDate = before.FirstEntryExitDate,
-                FirstEntryExitRouteInstanceId = await StillThereAsync(userId, before.FirstEntryExitTripId, cancellationToken)
-            }, cancellationToken);
-            // Setting dates takes a visit out of "cannot remember"; it was there before, so back it goes.
-            if (before.DatingSkipped)
-            {
-                await stationVisits.SkipDatingAsync(userId, visit.StationId, cancellationToken);
-            }
+            await RestoreVisitAsync(userId, visit, cancellationToken);
         }
         await routeInstances.DeleteAsync(userId, result.TripId, cancellationToken);
 
@@ -643,6 +621,37 @@ public class AddTripChange(
                 });
                 await dbContext.SaveChangesAsync(cancellationToken);
             }
+        }
+    }
+
+    /// <summary>
+    /// Puts a station visit back as it was before a change touched it: removed if the change made
+    /// it, its dates and trips restored otherwise. Through the visit service, like every visit write.
+    /// </summary>
+    public async Task RestoreVisitAsync(int userId, VisitTouched visit, CancellationToken cancellationToken)
+    {
+        var current = await stationVisits.GetAsync(userId, visit.StationId, cancellationToken);
+        if (current == null)
+        {
+            return;
+        }
+        if (visit.WasNew || visit.Before == null)
+        {
+            await stationVisits.UnmarkAsync(userId, visit.StationId, cancellationToken);
+            return;
+        }
+        var before = visit.Before;
+        await stationVisits.SetDatesAsync(userId, visit.StationId, new StationVisitDates
+        {
+            FirstStoppedDate = before.FirstStoppedDate,
+            FirstStoppedRouteInstanceId = await StillThereAsync(userId, before.FirstStoppedTripId, cancellationToken),
+            FirstEntryExitDate = before.FirstEntryExitDate,
+            FirstEntryExitRouteInstanceId = await StillThereAsync(userId, before.FirstEntryExitTripId, cancellationToken)
+        }, cancellationToken);
+        // Setting dates takes a visit out of "cannot remember"; it was there before, so back it goes.
+        if (before.DatingSkipped)
+        {
+            await stationVisits.SkipDatingAsync(userId, visit.StationId, cancellationToken);
         }
     }
 
@@ -671,7 +680,7 @@ public class AddTripChange(
     };
 
     /// <summary>Everything about a trip the user can edit, as one comparable string; null when the trip is gone.</summary>
-    private async Task<string?> SnapshotAsync(int tripId, CancellationToken cancellationToken)
+    public async Task<string?> SnapshotAsync(int tripId, CancellationToken cancellationToken)
     {
         var trip = await dbContext.RouteInstances.AsNoTracking()
             .Where(ri => ri.RouteInstanceId == tripId)

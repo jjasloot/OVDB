@@ -1,9 +1,10 @@
 # OVDB MCP server — design
 
 Status: **steps 1 to 3 of the rollout (§12) are built, and the first half of step 4**, on branch
-`mcp-server` (2026-11-29): tokens, `/mcp`, the eleven read-only tools, and two kinds of change
-that are prepared, applied and can be undone: adding a trip, and importing a route from
-OpenStreetMap (with its first trip). The Träwelling actions are still design. Reviewed against the code and the C#
+`mcp-server` (2026-11-30): tokens, `/mcp`, thirteen read tools, and four kinds of change that are
+prepared, applied and can be undone: adding a trip (or importing a Träwelling check-in as one),
+importing a route from OpenStreetMap with its first trip, marking a station visited, and
+changing trips' properties. The other Träwelling actions are still design. Reviewed against the code and the C#
 SDK (2.4.0); where building step 1 changed a detail, the text below says what was built.
 
 An [MCP](https://modelcontextprotocol.io) server inside `OV_DB` so an AI assistant (Claude Code,
@@ -286,7 +287,17 @@ the workhorse.
   `max_arrival_delay_min`, `late_arrival_min_total` (minutes late added up, early arrivals not
   subtracted), `distinct_routes`. Sorted by key or any metric, either way. A group of exactly one
   trip carries that trip's id and date.
-- Both lists page with `offset`.
+- Both lists page with `offset`. `group_by` takes two keys joined by `+` (one group per pair:
+  `property:Voertuig nummer+property:Voertuig type`), and `min_count` keeps only groups with at
+  least that many trips while `total_groups` still counts them all.
+- More filters: `crosses_border_of` (a region: trips partly in it and partly in another
+  country), `exclude_operators`, and a property filter with `missing: true` (trips without it).
+
+**`places_passed(places)`** — up to 50 places (name, lat, lng, radius) at once: per place the
+user's trips whose route passes within the radius, with the first and last, through the
+matcher's route index. Where none does, how close the user's routes come (within 25 km) and the
+nearest station, so a coordinate slightly off the line is not mistaken for "never". Built after
+the second test, where 20 landmarks took 27 calls and one wrong coordinate gave a false "never".
 - **Groups can overlap, and the result says when they do.** A route lies in every region it
   crosses, so with `country` or `region` a cross-border trip appears in each of its groups with
   its whole distance: the rows do not add up to the total. Likewise a route with two operators.
@@ -422,6 +433,20 @@ type and the maps are set in the same change, so the route never sits half-confi
 `ignore`, `apply_times`, `reimport`, `dismiss`. Undo per §6; undoing an `import` deletes the
 trip — the status is then no longer imported, and the next sweep (or a resync, for an old
 status) puts it back in the inbox. The preview states what undo will and will not do.
+
+**`prepare_mark_visit(station_id, level, trip_id? | date?)`** — marks a station visited without
+adding a trip (a station the user's trips start or end at with no visit record, say), through
+`StationVisitService` with source `Assistant`: dated from one of the user's trips, from a date,
+or undated (the preview then names the earliest trip starting or ending there). It only adds, as
+marking in the app does, and refuses up front when nothing would change. Undo puts the visit back
+(removed if it was new) and refuses once it was changed in the app.
+
+**`prepare_edit_trips(trip_ids, set_properties?, remove_properties?)`** — sets or removes
+properties on up to 100 existing trips in one change, through `RouteInstanceService` with
+everything else as it was. The preview lists per trip what changes; a new key is warned about,
+with the user's existing spelling when only the case differs. Undo puts each trip's properties
+back and refuses once one of them was edited in the app. (Saving recomputes a timed trip's
+duration, as saving in the app does.)
 
 **`apply_change(change_id, station_visits?, station_ids?)`** — asks the user to confirm where
 the client supports it (§6). **`undo_change(change_id)`**, **`list_changes(limit?)`**. All
@@ -567,8 +592,8 @@ Two rules keep it that way:
   maps and a single trip's date today; fixing incomplete data needs operator and line number
   added first, and its undo (many routes, many fields) is the hardest. After v1 has been used.
 - **Year-in-review as a tool**: needs its logic moved out of `StatsController` first.
-- Deletes (beyond undo), managing maps and route types, station visit marking on its own (only
-  as part of adding a trip, confirmed), Telegram.
+- Deletes (beyond undo), managing maps and route types, editing a trip's date, times or route
+  through MCP (only its properties), Telegram.
 - OAuth 2.1 (§3).
 - Raw OData or SQL passthrough: `query_trips` covers the questions without exposing the schema.
 - Transitous.

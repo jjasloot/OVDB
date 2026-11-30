@@ -220,6 +220,55 @@ public class McpQueryFeedbackTests
     }
 
     [Fact]
+    public async Task TwoKeysGiveOneGroupPerPair()
+    {
+        var result = await QueryAsync(groupBy: "route_type+year", limit: 20);
+
+        Assert.Equal(4, result.Groups.Single(g => g.Key == "Train · 2025").Count);
+        Assert.Equal(2, result.Groups.Single(g => g.Key == "Tram · 2025").Count);
+        Assert.Equal(1, result.Groups.Single(g => g.Key == "Train · 2023").Count);
+        var three = await Assert.ThrowsAsync<McpException>(() => QueryAsync(groupBy: "year+month+day"));
+        Assert.Contains("at most two keys", three.Message);
+    }
+
+    [Fact]
+    public async Task TripsThatCrossedACountrysBorder()
+    {
+        var intoGermany = await QueryAsync(new TripFilter { CrossesBorderOf = Germany });
+        var viaItsState = await QueryAsync(new TripFilter { CrossesBorderOf = NorthRhineWestphalia });
+        var outOfTheNetherlands = await QueryAsync(new TripFilter { CrossesBorderOf = Netherlands });
+
+        Assert.Equal(6, Assert.Single(intoGermany.Trips).TripId);
+        Assert.Equal(6, Assert.Single(viaItsState.Trips).TripId);
+        Assert.Equal(6, Assert.Single(outOfTheNetherlands.Trips).TripId);
+    }
+
+    [Fact]
+    public async Task SeveralPlacesAtOnce_AndAMissSaysHowCloseTheRoutesCame()
+    {
+        var context = await SeedAsync();
+        var tools = await TripToolsAsync(context);
+
+        var result = await tools.PlacesPassed(As(Me),
+        [
+            new PlacePoint { Name = "On the Winterswijk line", Lat = 52.0675, Lng = 6.382 },
+            new PlacePoint { Name = "600 m beside it", Lat = 52.072, Lng = 6.3869 },
+            new PlacePoint { Name = "Nowhere near", Lat = 48.0, Lng = 2.0 }
+        ]);
+
+        var on = result.Places[0];
+        Assert.Equal(2, on.Trips);
+        Assert.Contains("2023-08-12", on.First);
+        Assert.Contains("2025-05-03", on.Last);
+        var beside = result.Places[1];
+        Assert.Equal(0, beside.Trips);
+        Assert.InRange(beside.NearestRouteKm.Value, 0.4, 0.8);
+        Assert.NotNull(beside.NearestStation);
+        Assert.Null(result.Places[2].NearestRouteKm);
+        Assert.Equal(1, result.Passed);
+    }
+
+    [Fact]
     public async Task HoursInGroupsAreNotRoundedAway()
     {
         var result = await QueryAsync(new TripFilter { Routes = [ZutphenWinterswijk] }, "year");

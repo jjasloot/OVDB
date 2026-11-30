@@ -28,10 +28,10 @@ public class McpEndToEndTests
     /// <summary>Every tool the server offers. A new one is added here on purpose, not by accident.</summary>
     private static readonly string[] ExpectedTools =
         ["get_profile", "resolve", "query_trips", "get_journey", "station_history", "get_achievements", "traewelling_inbox", "render_map",
-         "osm_find_lines", "osm_line_stops", "line_history", "list_changes"];
+         "osm_find_lines", "osm_line_stops", "line_history", "list_changes", "places_passed"];
 
     /// <summary>What a token with write access sees on top of that.</summary>
-    private static readonly string[] WriteTools = ["prepare_add_trip", "prepare_import_route", "apply_change", "undo_change"];
+    private static readonly string[] WriteTools = ["prepare_add_trip", "prepare_import_route", "prepare_mark_visit", "prepare_edit_trips", "apply_change", "undo_change"];
 
     private static async Task<IHost> StartAsync(bool enabled = true)
     {
