@@ -373,6 +373,45 @@ public class McpEndToEndTests
     }
 
     [Fact]
+    public async Task ThePromptsAreListedAndFilledIn_AndOnlyNameToolsThatExist()
+    {
+        using var host = await StartAsync();
+        await using var client = await ConnectAsync(host, await TokenAsync(host));
+
+        var prompts = await client.ListPromptsAsync();
+        var review = await client.GetPromptAsync("year_in_review", new Dictionary<string, object> { ["year"] = "2025" });
+        var near = await client.GetPromptAsync("new_stations_near", new Dictionary<string, object> { ["place"] = "Zwolle" });
+        var badYear = await Record.ExceptionAsync(() => client.GetPromptAsync("year_in_review", new Dictionary<string, object> { ["year"] = "last year" }).AsTask());
+
+        Assert.Equal(["find_incomplete_data", "new_stations_near", "triage_traewelling_inbox", "year_in_review"], prompts.Select(p => p.Name).Order());
+        Assert.True(prompts.Single(p => p.Name == "new_stations_near").ProtocolPrompt.Arguments.Single(a => a.Name == "place").Required);
+        var reviewText = Assert.IsType<TextContentBlock>(Assert.Single(review.Messages).Content).Text;
+        Assert.Contains("from 2025-01-01 to 2025-12-31", reviewText);
+        Assert.Contains("for 2024 to compare", reviewText);
+        var nearText = Assert.IsType<TextContentBlock>(Assert.Single(near.Messages).Content).Text;
+        Assert.Contains("route_type 'train'", nearText);
+        Assert.Contains("OVDB has no timetables", nearText);
+        Assert.IsAssignableFrom<ModelContextProtocol.McpException>(badYear);
+
+        // A tool named in a prompt that the server does not have would send the model looking for it.
+        var tools = ExpectedTools.Concat(WriteTools).ToHashSet();
+        string[] parameters = ["osm_relation_id", "station_id", "station_ids", "route_id", "route_type", "group_by", "show_properties", "min_count", "stations_match", "traewelling_status_id", "speed_kmh", "arrival_delay_min", "apply_times"];
+        foreach (var prompt in prompts)
+        {
+            var arguments = prompt.Name switch
+            {
+                "year_in_review" => new Dictionary<string, object> { ["year"] = "2025" },
+                "new_stations_near" => new Dictionary<string, object> { ["place"] = "Zwolle" },
+                _ => new Dictionary<string, object>()
+            };
+            var text = ((TextContentBlock)(await client.GetPromptAsync(prompt.Name, arguments)).Messages.Single().Content).Text;
+            var named = System.Text.RegularExpressions.Regex.Matches(text, @"\b[a-z]+(?:_[a-z]+)+\b").Select(m => m.Value).Except(parameters).ToList();
+            Assert.NotEmpty(named);
+            Assert.All(named, name => Assert.Contains(name, tools));
+        }
+    }
+
+    [Fact]
     public async Task AToolErrorReachesTheModelWithItsMessage()
     {
         using var host = await StartAsync();

@@ -545,10 +545,24 @@ is the tool.
 
 ### MCP prompts
 
-Offered in the client's prompt picker, each a short template that names the tools to use:
-"Year in review", "Plan a day out with new stations from …", "Triage my Träwelling inbox",
-"Find incomplete data" (routes without type, operator or region; trips without times — listed
-with links to fix them in the app, since bulk edits are not in v1).
+Offered in the client's prompt picker (in Claude Code a slash command, `/mcp__ovdb__<name>`),
+each a short request that names the tools that answer it best, so the common questions take the
+short way. **Built** (`OV_DB/Mcp/Prompts/OvdbPrompts.cs`): only text, nothing read or written.
+- `year_in_review(year?)` — totals against the year before, per month, type, country and
+  operator, records, most-ridden routes, achievements, and a picture.
+- `new_stations_near(place, mode?)` — the lines around a station or town, ranked by how many of
+  their stops the user has no visit at: *where*, not *when*. It was "plan a day out", reframed:
+  OVDB has no timetables, so the prompt forbids times, frequencies and connections and points to
+  the operator's planner. It checks at most five lines, within the OSM lookup limit.
+- `triage_traewelling_inbox(date?)` — one table of proposals first (import onto which route,
+  import a new route, ignore; per conflict apply times, re-import or dismiss), then each change
+  prepared, previewed and applied one at a time on the user's yes.
+- `find_incomplete_data` — counts the '(no type)', '(no operator)', '(no country)' and '(no start
+  time)' groups, names the routes (`sort 'key'`, `order 'desc'` puts those groups first), and
+  lists trips missing a property; fixes properties with `prepare_edit_trips`, links to the app
+  for the rest.
+A prompt with no write tools behind it (a read-only token) only reports. A test checks that every
+tool a prompt names exists.
 
 ## 9. Groundwork in the existing code
 
@@ -660,12 +674,13 @@ Usable early, risky last: nothing existing is touched until step 4.
    `osm_line_stops`, `line_history`, and `render_map`'s `line` subject. **Built**, with tests
    (Overpass is faked in them), and tried against the real Overpass with one line and the seeded
    database. Not moved yet: the importer's `addRoute`, which step 4 needs.
-4. **Writes:** `RouteInstanceService` and the last-map guard, `McpChanges`, the three change
+4. **Writes:** `RouteInstanceService` and the last-map guard, `McpChanges`, the change
    kinds with their undo and rendered previews, the change log on the profile page. Test here
    whether Claude Code and Claude Desktop answer the confirmation request (§6).
    **Built so far** (migration `AddMcpChanges`): the groundwork, write tokens (a checkbox when
-   creating one), the *add trip* and *import route* kinds (`prepare_add_trip`,
-   `prepare_import_route` with its picture, `apply_change`, `undo_change`, `list_changes`), the
+   creating one), the *add trip*, *import route*, *mark visit* and *edit trips* kinds (`prepare_add_trip`,
+   `prepare_import_route` with its picture, `prepare_mark_visit`, `prepare_edit_trips`,
+   `apply_change`, `undo_change`, `list_changes`), the
    confirmation request, and the change log on the profile page; with tests, and tried over
    HTTP against the seeded MariaDB — the import with a real line from the real Overpass.
    **Träwelling actions** (`prepare_traewelling_action`: `ignore`, `apply_times`, `reimport`,
@@ -674,7 +689,7 @@ Usable early, risky last: nothing existing is touched until step 4.
    to a trip and undone (every field back, duration included), a re-import and a dismissal, each
    undone. Not tried with a live Träwelling connection (the copy has none), which none of them needs.
    **Still to test:** the confirmation request in Claude Desktop.
-5. MCP prompts; production.
+5. MCP prompts (**built** 2026-11-30, see §8); production.
 6. Later: bulk route edits, OAuth for claude.ai, then the network tools once
    `network-completion` is merged.
 

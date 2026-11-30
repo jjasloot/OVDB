@@ -144,7 +144,8 @@ public static class McpSetup
             .WithTools<AchievementTools>(JsonOptions)
             .WithTools<TraewellingTools>(JsonOptions)
             .WithTools<MapTools>(JsonOptions)
-            .WithTools<ChangeTools>(JsonOptions);
+            .WithTools<ChangeTools>(JsonOptions)
+            .WithPrompts<OV_DB.Mcp.Prompts.OvdbPrompts>();
 
         return services;
     }
