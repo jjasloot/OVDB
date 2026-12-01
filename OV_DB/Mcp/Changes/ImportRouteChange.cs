@@ -191,6 +191,12 @@ public class ImportRouteChange(
                 warnings.Add($"The check-in runs {checkIn.Transport?.Origin?.Name} → {checkIn.Transport?.Destination?.Name}, and this section runs {first} – {last}. Check from_stop and to_stop (the names can differ for the same station).");
             }
             warnings.AddRange(AddTripChange.CheckInWarnings(checkIn, line.Ref, km.Value));
+            // "Sprinter" names a kind of train, not a line: the number the route gets is OpenStreetMap's guess.
+            if (checkIn.Transport?.LineName is { } kind && !string.IsNullOrWhiteSpace(kind) && !kind.Any(char.IsDigit)
+                && line.Ref is { } number && number.Any(char.IsDigit))
+            {
+                warnings.Add($"The check-in names only '{kind.Trim()}', so {number.Trim()} is the number of the line chosen in OpenStreetMap, not one the check-in gives. Check it: other lines may call at the same stops.");
+            }
         }
 
         var diff = new Dictionary<string, string>();

@@ -78,6 +78,61 @@ public class OsmLineReader(IOsmLineService osm, IStationTripMatcher matcher)
         await matcher.MatchEachStopAsync(stops.Select(s => new StopPoint(s.Name ?? "", s.Lat, s.Lon)).ToList(), cancellationToken,
             IsStreetMode(relation?.Tags.GetValueOrDefault("route")) ? StreetStopMetres : null);
 
+    /// <summary>
+    /// The stops with their stations, each stop listed once. Some relations list a stop again: the
+    /// same node twice, or after their stops all the platforms of the big stations ("Lyon Part-Dieu"
+    /// a dozen times, matched once and the rest left without a station). Left out: a node already
+    /// listed; a stop without a station named like a stop that has one; a station already listed,
+    /// unless a circle line ends where it began.
+    /// </summary>
+    public async Task<(IReadOnlyList<OsmStop> Stops, IReadOnlyList<StationCandidate?> Stations)> MatchDistinctAsync(
+        IReadOnlyList<OsmStop> stops, CancellationToken cancellationToken, OsmRelationData? relation = null) =>
+        Distinct(stops, await MatchAsync(stops, cancellationToken, relation));
+
+    public static (IReadOnlyList<OsmStop> Stops, IReadOnlyList<StationCandidate?> Stations) Distinct(
+        IReadOnlyList<OsmStop> stops, IReadOnlyList<StationCandidate?> stations)
+    {
+        static string Key(string? name) => NameMatch.Fold(name ?? "").Trim().ToLowerInvariant();
+        var stationNames = new HashSet<string>();
+        for (var i = 0; i < stops.Count; i++)
+        {
+            if (stations[i] is { } station)
+            {
+                stationNames.Add(Key(station.StationName));
+                stationNames.Add(Key(stops[i].Name));
+                stationNames.Add(Key(StopName(stops[i])));
+            }
+        }
+        stationNames.Remove("");
+        var firstStation = stations.FirstOrDefault(s => s != null)?.StationId;
+        var nodes = new HashSet<long>();
+        var listed = new HashSet<int>();
+        var keptStops = new List<OsmStop>();
+        var keptStations = new List<StationCandidate?>();
+        for (var i = 0; i < stops.Count; i++)
+        {
+            if (!nodes.Add(stops[i].Id))
+            {
+                continue;
+            }
+            if (stations[i] is { } station)
+            {
+                var circleEnd = i == stops.Count - 1 && station.StationId == firstStation;
+                if (!listed.Add(station.StationId) && !circleEnd)
+                {
+                    continue;
+                }
+            }
+            else if (stationNames.Contains(Key(stops[i].Name)) || stationNames.Contains(Key(StopName(stops[i]))))
+            {
+                continue;
+            }
+            keptStops.Add(stops[i]);
+            keptStations.Add(stations[i]);
+        }
+        return (keptStops, keptStations);
+    }
+
     /// <summary>How close a tram, bus or ferry stop must be to a railway station whose name it does not share.</summary>
     public const double StreetStopMetres = 120.0;
 

@@ -664,6 +664,29 @@ city line; a route with no ends gave "the route's ends are  – ."; and the gaps
 a missing property by year (bus vehicle types were simply not recorded before 2020) and says
 which types "buses" covered.
 
+**Tested an eighth time 2026-12-01** (twice: 2024 time per operator, Lyon and Hannover by train,
+Arnhem by bus, 18–28 November in the inbox, "just the trams since 2020"; and Gent, Bern and
+Rotterdam by a second run). The inbox range, OVDB names in stop lists and on a train import,
+`radius_km` and `lacks ['operator_link']` held. Found and fixed since: a bus search missed
+trolleybuses, Arnhem's whole city network (`route_type` 'bus' now also finds trolleybus, 'tram'
+also light_rail); `stops` counted only stop positions (6 for a bus line with 42 platforms; now
+whichever of stops and platforms it has more of); `osm_line_stops` listed a station's platforms
+again after the line's end, unmatched ("Lyon Part-Dieu" ten times: a stop listed again is now
+left out, in `line_history` and the line picture too); `resolve` treated a hyphen or comma as a
+difference ("Lyon Perrache", '<from> => <to>' with "Amsterdam, Zuid"), and ranked Genthin above
+Gent-Sint-Pieters for "Gent"; an unmarked station where a trip of the user's ends read as new
+(`trips_starting_or_ending_here`); the line header kept OpenStreetMap's names for the ends; a
+leader line could run through another label, and a name level with a neighbour's square still
+read as that one's (labels now keep off leaders, leaders off labels, and nearness is measured
+from where the name is read); a city line's picture named early tram stops before the stations
+the user used (stops where more of their routes pass now come first); an import from a check-in
+that names only "Sprinter" now says the line number is OpenStreetMap's. Prompt texts: hours are
+compared per operator or country only where that group's share without times agrees (NS looked
++23 % on 14 % fewer km), ranked by the measure asked; a far end is retried by its most
+distinctive word; the express on the same ends is skipped; renumbered city lines are checked by
+place; and the gaps prompt says which unlinked operators OVDB has, keeps the year split over long
+periods, and says what a tram type holds.
+
 **Tested a seventh time 2026-12-01** (2025 hours per country by train, Antwerpen and Bern by
 train, Den Haag by tram, last week's check-ins, "what I rode with NS"). Hours per country add up
 (565.24 of 565.25 h), the operator link and the operator tie-break work. Found and fixed since:

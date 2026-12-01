@@ -77,12 +77,32 @@ public static class NameMatch
 
     /// <summary>The in-memory counterpart, for values that are not columns (an operator's list of names).</summary>
     public static bool Contains(string value, string query) =>
-        value != null && value.Contains(query.Trim(), StringComparison.OrdinalIgnoreCase);
+        value != null && Fold(value).Contains(Fold(query.Trim()), StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// A name with its punctuation folded away: a hyphen is a space and a comma nothing, so
+    /// "Lyon-Perrache" is "Lyon Perrache" and "Amsterdam, Zuid" is "Amsterdam Zuid". Applied the same
+    /// way to the column (as SQL REPLACE) and to the query, so the two always agree.
+    /// </summary>
+    public static string Fold(string value) =>
+        value.Replace(",", "").Replace("-", " ").Replace("  ", " ").Replace("  ", " ");
+
+    private static readonly System.Reflection.MethodInfo Replace =
+        typeof(string).GetMethod(nameof(string.Replace), [typeof(string), typeof(string)])!;
+
+    private static Expression Folded(Expression value)
+    {
+        foreach (var (from, to) in new[] { (",", ""), ("-", " "), ("  ", " "), ("  ", " ") })
+        {
+            value = Expression.Call(value, Replace, Expression.Constant(from), Expression.Constant(to));
+        }
+        return value;
+    }
 
     private static Expression<Func<T, bool>> Build<T>(Expression<Func<T, string>> selector, string query, string method)
     {
-        var needle = Expression.Constant(query.Trim().ToLowerInvariant());
-        var lowered = Expression.Call(selector.Body, typeof(string).GetMethod(nameof(string.ToLower), Type.EmptyTypes)!);
+        var needle = Expression.Constant(Fold(query.Trim()).ToLowerInvariant());
+        var lowered = Expression.Call(Folded(selector.Body), typeof(string).GetMethod(nameof(string.ToLower), Type.EmptyTypes)!);
         var test = Expression.Call(lowered, typeof(string).GetMethod(method, [typeof(string)])!, needle);
         var notNull = Expression.NotEqual(selector.Body, Expression.Constant(null, typeof(string)));
         return Expression.Lambda<Func<T, bool>>(Expression.AndAlso(notNull, test), selector.Parameters);

@@ -423,9 +423,15 @@ namespace OV_DB.Services
         public static string BuildSearchQuery(OsmLineSearch search)
         {
             var filters = new StringBuilder();
-            filters.Append(search.RouteType is { } type && type != OSMRouteType.not_specified
-                ? $"[\"route\"=\"{type}\"]"
-                : "[\"route\"]");
+            filters.Append(search.RouteType switch
+            {
+                null or OSMRouteType.not_specified => "[\"route\"]",
+                // Mappers tag a town's trolleybuses (Arnhem's whole city network) apart from its buses,
+                // and a tram as light_rail or the other way round: a rider calls them by one name.
+                OSMRouteType.bus => "[\"route\"~\"^(bus|trolleybus)$\"]",
+                OSMRouteType.tram => "[\"route\"~\"^(tram|light_rail)$\"]",
+                var type => $"[\"route\"=\"{type}\"]"
+            });
             if (!string.IsNullOrWhiteSpace(search.Reference))
             {
                 filters.Append($"[\"ref\"=\"{QlString(search.Reference.Trim())}\"]");
@@ -471,8 +477,9 @@ namespace OV_DB.Services
         }
 
         /// <summary>
-        /// How many stops a relation lists: its stop positions, or its platforms where it maps no
-        /// stop positions (a stop usually has one of each). Null without members.
+        /// How many stops a relation lists: its stop positions or its platforms, whichever it has more
+        /// of. A stop usually has one of each, but many bus lines map a platform at every stop and a
+        /// stop position at only a few. Null without members.
         /// </summary>
         public static int? StopCount(IReadOnlyCollection<Member> members)
         {
@@ -481,8 +488,7 @@ namespace OV_DB.Services
                 return null;
             }
             static bool Is(Member m, string role) => m.Role != null && m.Role.StartsWith(role, StringComparison.OrdinalIgnoreCase);
-            var stops = members.Count(m => Is(m, "stop"));
-            return stops > 0 ? stops : members.Count(m => Is(m, "platform"));
+            return Math.Max(members.Count(m => Is(m, "stop")), members.Count(m => Is(m, "platform")));
         }
 
         private static string QlString(string value) => value.Replace("\\", "\\\\").Replace("\"", "\\\"");

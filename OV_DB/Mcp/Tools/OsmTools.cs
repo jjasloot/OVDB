@@ -23,7 +23,7 @@ namespace OV_DB.Mcp.Tools;
 /// of the user's stations. The only tools that reach outside OVDB, hence <c>OpenWorld</c>.
 /// </summary>
 [McpServerToolType]
-public class OsmTools(OVDBDatabaseContext dbContext, IOsmLineService osm, OsmLineReader reader, StationFacts facts, McpLookups lookups)
+public class OsmTools(OVDBDatabaseContext dbContext, IOsmLineService osm, OsmLineReader reader, StationFacts facts, McpLookups lookups, IStationTripMatcher matcher)
 {
     public const string Source = "OpenStreetMap (© OpenStreetMap contributors, ODbL)";
     /// <summary>A line longer than this is asked for in sections.</summary>
@@ -46,7 +46,7 @@ public class OsmTools(OVDBDatabaseContext dbContext, IOsmLineService osm, OsmLin
         [Description("Part of the network's name, any case: \"VRR\", \"U-OV\".")] string? network = null,
         [Description("Part of the operator's name, any case: \"Arriva\". Only together with ref, network or station_id.")] string? @operator = null,
         [Description("An OVDB station id (from resolve, kind 'station'): only lines with a stop within 500 m of it.")] int? station_id = null,
-        [Description("train, light_rail, subway, tram, bus, trolleybus, minibus, share_taxi, ferry or funicular.")] string? route_type = null,
+        [Description("train, light_rail, subway, tram, bus, trolleybus, minibus, share_taxi, ferry or funicular. 'bus' also finds trolleybuses and 'tram' also light_rail, as mappers tag them either way; each line's route_type says which.")] string? route_type = null,
         [Description("The lines as OpenStreetMap had them on this day, YYYY-MM-DD — for a line that has since changed or closed. Slower.")] string? date = null,
         [Description("Most lines to return. Default 25, at most 100.")] int? limit = null,
         CancellationToken cancellationToken = default)
@@ -175,14 +175,31 @@ public class OsmTools(OVDBDatabaseContext dbContext, IOsmLineService osm, OsmLin
     {
         var userId = lookups.Begin(user);
         var relation = await reader.RelationAsync(osm_relation_id, date, userId, cancellationToken);
-        var stations = await reader.MatchAsync(relation.Stops, cancellationToken, relation);
+        var (listed, stations) = await reader.MatchDistinctAsync(relation.Stops, cancellationToken, relation);
 
         var stationIds = stations.Where(s => s != null).Select(s => s!.StationId).Distinct().ToList();
         var visits = await dbContext.StationVisits.AsNoTracking()
             .Where(v => v.UserId == userId && stationIds.Contains(v.StationId))
             .ToDictionaryAsync(v => v.StationId, cancellationToken);
 
-        var stops = relation.Stops.Select((stop, index) => new OsmStopItem
+        // A station with no visit record where a trip of the user's starts or ends is not new to
+        // them, only unmarked. From an index already built only, as resolve does.
+        var endsHere = new Dictionary<int, int>();
+        var indexWarm = await matcher.IsRouteIndexWarmAsync(cancellationToken);
+        if (indexWarm)
+        {
+            foreach (var stationId in stationIds.Where(id => !visits.ContainsKey(id)))
+            {
+                var trips = (await matcher.FindStationTripsAsync(userId, stationId, cancellationToken)).Offered;
+                var ending = trips.Count(t => t.Evidence == VisitEvidence.RouteEndpoint);
+                if (ending > 0)
+                {
+                    endsHere[stationId] = ending;
+                }
+            }
+        }
+
+        var stops = listed.Select((stop, index) => new OsmStopItem
         {
             Order = index + 1,
             OsmStopId = stop.Id,
@@ -193,16 +210,38 @@ public class OsmTools(OVDBDatabaseContext dbContext, IOsmLineService osm, OsmLin
             StationId = stations[index]?.StationId,
             Visited = stations[index] is { } matched
                 ? visits.TryGetValue(matched.StationId, out var visit) ? McpLookups.VisitLevel(visit) : "no"
-                : null
+                : null,
+            TripsStartingOrEndingHere = stations[index] is { } unmarked ? endsHere.GetValueOrDefault(unmarked.StationId) is > 0 and var n ? n : null : null
         }).ToList();
+        var notes = Notes(relation, stops.Count, stationIds.Count) ?? [];
+        if (endsHere.Count > 0)
+        {
+            notes.Add("trips_starting_or_ending_here: no visit record, but a trip of the user's starts or ends at that station. It is not new to them, only unmarked: name it apart.");
+        }
+        if (!indexWarm && stops.Any(s => s.Visited == "no"))
+        {
+            notes.Add("OVDB is rebuilding its station index, so trips that start or end at a station without a visit record are not shown; line_history has them.");
+        }
 
+        var line = Line(relation);
+        // The ends by OVDB's names too, as the stops below are ("Rotterdam, Rotterdam Centraal" is Rotterdam
+        // Centraal) — only where both name the same town: a relation's from and to can run the other way
+        // round from its list of stops.
+        if (stations.Count > 0 && stations[0] is { } first && SameTown(first.StationName, line.From))
+        {
+            (line.OsmFrom, line.From) = (line.From, first.StationName);
+        }
+        if (stations.Count > 1 && stations[^1] is { } last && SameTown(last.StationName, line.To))
+        {
+            (line.OsmTo, line.To) = (line.To, last.StationName);
+        }
         return new OsmLineStopsResult
         {
-            Line = Line(relation),
+            Line = line,
             Stops = stops,
             OvdbStations = stationIds.Count,
             Source = Source,
-            Notes = Notes(relation, stops.Count, stationIds.Count)
+            Notes = notes.Count > 0 ? notes : null
         };
     }
 
@@ -232,7 +271,7 @@ public class OsmTools(OVDBDatabaseContext dbContext, IOsmLineService osm, OsmLin
                 $"This line has {section.Count} stops; at most {MaxHistoryStops} at a time. Give from_stop and to_stop (osm_stop_id from osm_line_stops) for a section.");
         }
 
-        var stations = await reader.MatchAsync(section, cancellationToken, relation);
+        (section, var stations) = await reader.MatchDistinctAsync(section, cancellationToken, relation);
         var stationIds = stations.Where(s => s != null).Select(s => s!.StationId).Distinct().ToList();
         var dutch = await lookups.PrefersDutchAsync(userId, cancellationToken);
         var known = (await facts.ForStationsAsync(userId, stationIds, dutch, null, cancellationToken)).ToDictionary(i => i.Id);
@@ -291,6 +330,18 @@ public class OsmTools(OVDBDatabaseContext dbContext, IOsmLineService osm, OsmLin
     }
 
     // ---- shared ----------------------------------------------------------------------------------
+
+    /// <summary>Two different spellings that start with the same word: "Langnau i.E." and "Langnau im Emmental".</summary>
+    internal static bool SameTown(string station, string? osm)
+    {
+        static string FirstWord(string name) => NameMatch.Fold(name).Trim().ToLowerInvariant().Split(' ', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? "";
+        if (string.IsNullOrWhiteSpace(osm) || string.Equals(station, osm.Trim(), StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        var word = FirstWord(station);
+        return word.Length >= 3 && word == FirstWord(osm);
+    }
 
     public static OsmLineInfo Line(OsmRelationData relation)
     {
@@ -412,6 +463,10 @@ public sealed class OsmLineInfo
     public string? Ref { get; set; }
     public string? From { get; set; }
     public string? To { get; set; }
+    /// <summary>OpenStreetMap's from, where From is the OVDB station's name instead.</summary>
+    public string? OsmFrom { get; set; }
+    /// <summary>OpenStreetMap's to, where To is the OVDB station's name instead.</summary>
+    public string? OsmTo { get; set; }
     public string? Operator { get; set; }
     public string? Network { get; set; }
     public string? RouteType { get; set; }
@@ -440,6 +495,8 @@ public sealed class OsmStopItem
     public int? StationId { get; set; }
     /// <summary>The user's own visit record; absent when the stop is not an OVDB station.</summary>
     public string? Visited { get; set; }
+    /// <summary>With no visit record: the user's trips that start or end at this station. Not new to them, only unmarked.</summary>
+    public int? TripsStartingOrEndingHere { get; set; }
 }
 
 public sealed class LineHistoryResult

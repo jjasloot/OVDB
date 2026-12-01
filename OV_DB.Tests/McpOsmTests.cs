@@ -50,6 +50,50 @@ public class OsmLineServiceTests
         Assert.Contains("""(relation(bn.near)["route"];relation(bw.near)["route"];);out body center;""", query);
     }
 
+    [Theory]
+    [InlineData(OSMRouteType.bus, "^(bus|trolleybus)$")]
+    [InlineData(OSMRouteType.tram, "^(tram|light_rail)$")]
+    public void ABusSearchAlsoFindsTrolleybuses_AndATramSearchLightRail(OSMRouteType type, string routes)
+    {
+        var query = OsmLineService.BuildSearchQuery(new OsmLineSearch { Reference = "7", RouteType = type });
+
+        Assert.Contains($"[\"route\"~\"{routes}\"]", query);
+    }
+
+    [Fact]
+    public void ALinesStopCountIsItsStopsOrItsPlatforms_WhicheverItHasMore()
+    {
+        static Member M(string role) => new() { Type = TypeEnum.Node, Ref = 1, Role = role };
+        // A bus line with a platform at every stop and a stop position at only a few.
+        var bus = Enumerable.Repeat(M("stop"), 6).Concat(Enumerable.Repeat(M("platform"), 42)).Concat([M("")]).ToList();
+        var train = Enumerable.Repeat(M("stop"), 11).Concat(Enumerable.Repeat(M("platform"), 11)).ToList();
+
+        Assert.Equal(42, OsmLineService.StopCount(bus));
+        Assert.Equal(11, OsmLineService.StopCount(train));
+    }
+
+    [Fact]
+    public void AStopListedAgainIsLeftOut_ButACircleKeepsItsEnd()
+    {
+        static OsmStop Stop(long id, string name) => new() { Id = id, Name = name, FriendlyName = name };
+        static StationCandidate Station(int id, string name) => new(id, name, VisitEvidence.Stopover, 10);
+        // TER 11: its stops, then the same node again, then the platforms of the big stations.
+        var stops = new[] { Stop(1, "Lyon Perrache"), Stop(2, "Chamelet"), Stop(2, "Chamelet"), Stop(3, "Nevers"),
+            Stop(4, "Lyon Perrache"), Stop(5, "Lyon Perrache"), Stop(6, "Nevers"), Stop(7, "Lozanne") };
+        StationCandidate?[] stations = [Station(10, "Lyon-Perrache"), Station(20, "Chamelet"), null, Station(30, "Nevers"),
+            null, null, Station(30, "Nevers"), Station(40, "Lozanne")];
+        var circle = new[] { Stop(1, "A"), Stop(2, "B"), Stop(3, "A") };
+        StationCandidate?[] circleStations = [Station(10, "A"), Station(20, "B"), Station(10, "A")];
+        var bus = new[] { Stop(1, "Kerkplein"), Stop(2, "Markt"), Stop(3, "Kerkplein") };
+
+        var (kept, _) = OsmLineReader.Distinct(stops, stations);
+
+        Assert.Equal([1L, 2, 3, 7], kept.Select(s => s.Id));
+        Assert.Equal([1L, 2, 3], OsmLineReader.Distinct(circle, circleStations).Stops.Select(s => s.Id));
+        // Bus stops are no stations: a loop back to the first stop stays.
+        Assert.Equal([1L, 2, 3], OsmLineReader.Distinct(bus, new StationCandidate?[3]).Stops.Select(s => s.Id));
+    }
+
     [Fact]
     public void WhatWasTypedCannotChangeTheQuery()
     {
@@ -310,7 +354,7 @@ public class McpOsmToolsTests
         var service = Service(overpass, clock);
         var lookups = Lookups(context);
         var tools = new OsmTools(context, service, new OsmLineReader(service, matcher),
-            new StationFacts(context, matcher, new MatcherWarmupQueue(), lookups), lookups);
+            new StationFacts(context, matcher, new MatcherWarmupQueue(), lookups), lookups, matcher);
         return (tools, overpass, clock);
     }
 

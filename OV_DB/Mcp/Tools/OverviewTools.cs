@@ -276,13 +276,17 @@ public class OverviewTools(OVDBDatabaseContext dbContext, TripQueryService trips
         {
             // The name itself first; then, for a town, its main station ahead of the suburban halts
             // that share its name ("Freiburg (Breisgau) Hauptbahnhof" before "Freiburg-Herdern").
+            // A whole word ("Gent-Sint-Pieters" for "Gent") before a longer word ("Genthin").
             var lowered = text!.Trim().ToLowerInvariant();
+            string word = lowered + " ", hyphen = lowered + "-";
             stations = stations
                 .OrderBy(s => spellings.Contains(s.Name.ToLower()) ? 0
-                    : s.Name.ToLower().StartsWith(lowered) && (s.Name.ToLower().Contains("hauptbahnhof") || s.Name.ToLower().Contains("centraal")
+                    : (s.Name.ToLower().StartsWith(word) || s.Name.ToLower().StartsWith(hyphen))
+                        && (s.Name.ToLower().Contains("hauptbahnhof") || s.Name.ToLower().Contains("centraal")
                         || s.Name.ToLower().EndsWith(" hbf") || s.Name.ToLower().Contains("central") || s.Name.ToLower().Contains("hlavní nádraží")) ? 1
-                    : s.Name.ToLower().StartsWith(lowered) ? 2
-                    : 3)
+                    : s.Name.ToLower().StartsWith(word) || s.Name.ToLower().StartsWith(hyphen) ? 2
+                    : s.Name.ToLower().StartsWith(lowered) ? 3
+                    : 4)
                 .ThenBy(s => s.Name.Length)
                 .ThenBy(s => s.Name);
         }

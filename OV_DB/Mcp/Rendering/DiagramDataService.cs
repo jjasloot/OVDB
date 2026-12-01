@@ -453,8 +453,7 @@ public class DiagramDataService(OVDBDatabaseContext dbContext, TripQueryService 
             throw new McpException("A line diagram needs osm_relation_id (from osm_find_lines).");
         }
         var relation = await osmLines.RelationAsync(relationId.Value, date, userId, cancellationToken);
-        var section = OsmLineReader.Section(relation, fromStop, toStop);
-        var matched = await osmLines.MatchAsync(section, cancellationToken, relation);
+        var (section, matched) = await osmLines.MatchDistinctAsync(OsmLineReader.Section(relation, fromStop, toStop), cancellationToken, relation);
 
         var stationIds = matched.Where(m => m != null).Select(m => m!.StationId).Distinct().ToList();
         var visits = await dbContext.StationVisits.AsNoTracking()
@@ -466,6 +465,9 @@ public class DiagramDataService(OVDBDatabaseContext dbContext, TripQueryService 
         // those routes underneath, so the plan is seen against what is already theirs.
         var reached = new Dictionary<int, int>();
         var routeIds = new HashSet<int>();
+        // Per stop that is no station, the routes passing it, and which of them are the user's.
+        var stopRoutes = new Dictionary<int, List<int>>();
+        var usersRoutes = new HashSet<int>();
         var indexReady = true;
         if (!waitForIndex && !await matcher.IsRouteIndexWarmAsync(cancellationToken))
         {
@@ -489,17 +491,18 @@ public class DiagramDataService(OVDBDatabaseContext dbContext, TripQueryService 
             {
                 if (matched[i] == null)
                 {
-                    nearStops.UnionWith((await matcher.FindRoutesNearAsync(section[i].Lat, section[i].Lon, StopRouteMetres, cancellationToken)).Keys);
+                    stopRoutes[i] = (await matcher.FindRoutesNearAsync(section[i].Lat, section[i].Lon, StopRouteMetres, cancellationToken)).Keys.ToList();
+                    nearStops.UnionWith(stopRoutes[i]);
                 }
             }
-            nearStops.ExceptWith(routeIds);
             if (nearStops.Count > 0)
             {
                 var candidates = nearStops.ToList();
-                routeIds.UnionWith(await dbContext.Routes.AsNoTracking()
+                usersRoutes.UnionWith(await dbContext.Routes.AsNoTracking()
                     .Where(r => candidates.Contains(r.RouteId) && r.RouteMaps.Any(rm => rm.Map.UserId == userId))
                     .Select(r => r.RouteId)
                     .ToListAsync(cancellationToken));
+                routeIds.UnionWith(usersRoutes);
             }
         }
 
@@ -511,7 +514,11 @@ public class DiagramDataService(OVDBDatabaseContext dbContext, TripQueryService 
             var end = i == 0 || i == section.Count - 1;
             if (matched[i] is not { } station)
             {
-                stations.Add(new DiagramStation(OsmLineReader.StopName(stop), stop.Lat, stop.Lon, DiagramStationStyle.Plain, end ? 0 : 4000 + i, MustLabel: end || section.Count <= NameEveryStopUpTo));
+                // A stop where more of the user's own routes pass is more likely one they know (the
+                // city's main station, a transfer), so it is named before the stops in between.
+                var theirs = stopRoutes.TryGetValue(i, out var passing) ? passing.Count(usersRoutes.Contains) : 0;
+                var plainRank = theirs > 0 ? 3500 - Math.Min(theirs, 499) : 4000 + i;
+                stations.Add(new DiagramStation(OsmLineReader.StopName(stop), stop.Lat, stop.Lon, DiagramStationStyle.Plain, end ? 0 : plainRank, MustLabel: end || section.Count <= NameEveryStopUpTo));
                 continue;
             }
             if (!drawn.Add(station.StationId))

@@ -49,8 +49,9 @@ public class OvdbPrompts(TimeProvider timeProvider)
 
             How to go about it:
             {compare}
-               Compare trips and km. Compare hours only when both have a similar trips_without_duration; otherwise
-               leave hours out of the comparison and say why.
+               Compare trips and km. Compare hours only when trips_without_duration is about the same share of the
+               trips in both (within five percentage points); otherwise leave hours out of the comparison and give the
+               two shares.
             2. query_trips for {which} grouped by 'month' (limit 12), by 'route_type', by 'country' (limit 50) and by
                'operator' (limit 10). If a result says it is truncated, say so rather than leaving groups out silently.
                With overlapping groups (countries, operators), quote 'total' for the overall figure, never a sum. Km and
@@ -70,6 +71,13 @@ public class OvdbPrompts(TimeProvider timeProvider)
             If my question is about one kind of transport ("by train", "on the rails", "by bus"), add that to the filter of
             every call above, render_map included: train_only true for trains, otherwise route_types (from get_profile).
             Say that the review covers only that.
+
+            If I ask something specific ("how many hours by train in each country?"), answer that first, in a line or a
+            small table, and keep the rest of the review short. Rank by the measure I ask about (sort 'hours' for time,
+            'km' for distance). Comparing years per operator or country, take the hours rule per group: group_by
+            'operator+year' (or 'country+year') gives each group's own trips_without_duration. Where its share differs
+            by more than five points between the years, compare that group's km instead and give both shares: more
+            hours may only be more trips with times.
 
             Write it as a short, friendly review with a few headings: the year in numbers (with the change from
             {which - 1}), where I went and how, the records, the lines I rode most, and one or two things that stand out.
@@ -124,11 +132,17 @@ public class OvdbPrompts(TimeProvider timeProvider)
                    to the 'only stopped' list below, and spend lookups only to say which lines call there.
                    Otherwise prefer stopping services: osm_find_lines gives a line's service ('commuter', 'regional') where
                    OpenStreetMap has it and its number of stops (a stopping service has more than an express on the same
-                   ends; lines marked same_ends_as have the same ends and as many stops, so one lookup does for them), and S-Bahn, RS, RB, Sprinter, TER, Regio and stoptrein are such services (NS names
-                   its lines by series only: the 4000s to 9000s are Sprinters). Before spending a lookup on a line, resolve
-                   its far end (free): a line ending where I have got off before is less likely to have new stations. For
-                   at most five lines, osm_line_stops: the stops where I have no visit at all, and which of them are OVDB
-                   stations.
+                   ends; lines marked same_ends_as have the same ends and as many stops, so one lookup does for them; a
+                   line with the same ends as one already looked up and fewer stops is its express: skip it), and S-Bahn,
+                   RS, RB, Sprinter, TER, Regio and stoptrein are such services (NS names its lines by series only: the
+                   4000s to 9000s are Sprinters). Relations with no ref, or named by a range of train numbers, often
+                   repeat a numbered line on the same ends: skip them unless nothing else covers those ends. Before
+                   spending a lookup on a line, resolve its far end (free; if OpenStreetMap's spelling does not resolve,
+                   try its most distinctive word: 'Bercy' for 'Paris Bercy', 'Langnau' for 'Langnau i.E.'): a line ending
+                   where I have got off before is less likely to have new stations. For at most five lines,
+                   osm_line_stops: the stops where I have no visit at all, and which of them are OVDB stations. A stop
+                   that is 'no' but has trips_starting_or_ending_here is not new: a trip of mine starts or ends there and
+                   it is only unmarked. Name it apart.
                 4. Count each station once. Lines share stops: rank the lines by new stations, and for each line below the
                    first, say how many it adds beyond the lines above it. A stop that maps to another name of a station I
                    have used (a border station's two national names, say) is not new.
@@ -151,20 +165,26 @@ public class OvdbPrompts(TimeProvider timeProvider)
 
             How to go about it:
             {findStation}
-            2. osm_find_lines with that station_id, route_type '{kind}' and limit 100. In a city not every line calls at
-               the main station: take the network these lines belong to and search again with that network and
-               route_type '{kind}' (limit 100). Keep every line from the first search. A network can cover a whole region
-               ('Twente' is far more than Enschede): from it add only lines that start, end or are named in the town, and
-               if the result says it was cut short, say so. A line comes once per direction and variant: keep one
-               relation per line (ref).
+            2. osm_find_lines with that station_id, route_type '{kind}' and limit 100 ('bus' also finds trolleybuses and
+               'tram' light_rail: each line's route_type says which). In a city not every line calls at the main
+               station: take the network these lines belong to and search again with that network and route_type
+               '{kind}' (limit 100). Keep every line from the first search. A network can cover a whole region ('Twente'
+               is far more than Enschede): from it add only lines that start, end or are named in the town — by their
+               from, to and name, not their number: the same number can be another town's line in that network
+               (Nijmegen's 1 to 3 in Arnhem-Nijmegen). If the result says it was cut short, say so. A line comes once per
+               direction and variant: keep one relation per line (ref).
             3. Which of these lines I have ridden, by place: query_trips with filter near (the station's lat and lng,
                radius_m 5000) and group_by 'route_type+line_number' — my type for these may have its own name ('Rail' for
-               trams, say) and hold metros and the like too: say so. Grouped by 'line_number+year' it also shows when I
-               rode each line last. Not by operator: a regional operator (Arriva, Keolis, Qbuzz, Transdev) runs the same numbers
+               trams, say) and hold metros and the like too: say so. With route_types set to those types, grouped by
+               'line_number+year', it also shows when I rode each line last (without them, bus 1 and tram 1 share a row). Not by operator: a regional operator (Arriva, Keolis, Qbuzz, Transdev) runs the same numbers
                in other towns, and a line I rode under an earlier operator still counts as ridden. A key like '2/12'
                counts for both lines, but only for the stretch they share: say so. 'M52' is line 52, and a route with no
                line number may carry it in its name ('6 Enschede CS - Boekelo'). A line I have no trips on is new as a
-               whole. If I have no {kind} trips there at all, say so: then every line is new.
+               whole. If I have no {kind} trips there at all, say so: then every line is new. Lines get renumbered
+               (Rotterdam's tram 23 runs as the 3 today): when a number I rode there is missing from OpenStreetMap's list,
+               a new number may be its successor. Before calling such a line new, query_trips with filter near one of
+               its middle stops (radius_m 300) and group_by 'route_type+line_number'; if my old line ran there, say the
+               line is likely the old one renumbered.
             4. For at most four lines I have not ridden, osm_line_stops: where each runs and its stops. With more new
                lines than that, pick the ones whose ends lie farthest apart, and name the others with their ends. Count a stop once
                even when it is listed twice (one per platform). Rank the lines by stops, and for each line below the
@@ -249,11 +269,14 @@ public class OvdbPrompts(TimeProvider timeProvider)
                empty result means no gap. Walking, cycling and other types that are not public transport have no operator
                by nature: report them apart, not as gaps. Then lacks ['operator_link'], group_by 'operator': operators
                typed on a route but not linked to one of OVDB's ('Keolis Lyon', 'NS/Keolis'). Their trips are missing from
-               per-operator totals; linking is done in the app (Operators › connect routes).
+               per-operator totals. For the largest few, say whether OVDB has that operator (resolve with kind 'operator'
+               and the name's most distinctive word: 'Keolis', 'Plzeň'): those can be linked in the app (Operators ›
+               connect routes); the others must be added as operators first.
             3. Times: query_trips with filter lacks ['times'] and group_by 'year'. That shows whether trips without times
                are old history or recent gaps. Do not list their routes.
             4. Line numbers: lacks ['line_number'] with the public-transport route types, group_by 'route_type', then by
-               'year'. Some services have no number at all (UK trains, funiculars, specials): a note, not a must-fix.
+               'year'. Some services have no number at all (UK trains, funiculars, rail-replacement buses, specials): a
+               note, not a must-fix.
                Point out routes whose name starts with a number ('ICE 25: …') but have none set: that one is known.
             5. To name the routes, only for a gap that exists: the same lacks filter with route_types [the public-transport
                types], group_by 'route' — only the routes with the gap, each with its link.
@@ -268,11 +291,13 @@ public class OvdbPrompts(TimeProvider timeProvider)
 
             If I ask about one kind of transport ("mainly the trains"), add it to every call: train_only true for trains,
             otherwise route_types. train_only includes the cable and rack railways I count as trains, and "buses" may or
-            may not include rail-replacement and on-demand types: say which types you counted. If I ask about one
+            may not include rail-replacement and on-demand types, and a tram type may hold metros and people movers
+            too: say which types you counted and what is in them. If I ask about one
             operator, add operators [its id, from resolve kind 'operator'] to every call and skip the operator gaps; say
             that routes where its name is only typed ('NS International / DB') are not in. If I ask about a period
-            ("the last two years", "since the summer"), add from and to to every call, say which dates you took, and
-            skip the counts by year.
+            ("the last two years", "since the summer"), add from and to to every call and say which dates you took.
+            Skip the counts by year only for a period of a year or less: over longer ones they show when I started
+            recording something.
 
             Report per kind of gap how many trips it affects, with a few examples and their links.
             A missing trip property can be fixed from here, but propose a value only when every comparable trip (same

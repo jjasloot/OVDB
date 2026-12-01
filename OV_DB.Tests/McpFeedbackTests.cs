@@ -268,6 +268,28 @@ public class McpQueryFeedbackTests
     }
 
     [Fact]
+    public async Task HyphensAndCommasDoNotStopAMatch_AndAWholeWordComesFirst()
+    {
+        var context = await SeedAsync();
+        context.Stations.AddRange(
+            new OVDB_database.Models.Station { Id = 111, OsmId = 9111, Name = "Lyon-Perrache", Lattitude = 45.749, Longitude = 4.826 },
+            new OVDB_database.Models.Station { Id = 112, OsmId = 9112, Name = "Lyon Part-Dieu", Lattitude = 45.760, Longitude = 4.859 },
+            new OVDB_database.Models.Station { Id = 113, OsmId = 9113, Name = "Genthin", Lattitude = 52.40, Longitude = 12.16 },
+            new OVDB_database.Models.Station { Id = 114, OsmId = 9114, Name = "Gent-Sint-Pieters", Lattitude = 51.036, Longitude = 3.710 });
+        await context.SaveChangesAsync();
+        var tools = await OverviewToolsAsync(context);
+
+        var perrache = await tools.Resolve(As(Me), "station", "Lyon Perrache");
+        var partDieu = await tools.Resolve(As(Me), "station", "Lyon-Part-Dieu");
+        var gent = await tools.Resolve(As(Me), "station", "Gent");
+
+        Assert.Equal(111, Assert.Single(perrache.Matches).Id);
+        Assert.Equal(112, Assert.Single(partDieu.Matches).Id);
+        Assert.Equal([114, 113], gent.Matches.Select(m => m.Id!.Value));
+        Assert.True(NameMatch.Contains("52: Amsterdam, Zuid => Amsterdam, Centraal Station", "Amsterdam Zuid => Amsterdam, Centraal Station"));
+    }
+
+    [Fact]
     public async Task StationsNearAPlaceCanBeKeptWithinARadius()
     {
         var tools = await OverviewToolsAsync(await SeedAsync());

@@ -433,6 +433,8 @@ public sealed class DiagramRenderer(IFontLoader fontLoader) : IDiagramRenderer
         var badgeBoxes = badges.Select(b => b.Box).ToList();
         var placed = new List<Box>();
         var dots = new List<Node>();
+        // Leader lines drawn so far: no label may lie across one, or the name reads as its stop's.
+        var leaders = new List<(Vector2 From, Vector2 To)>();
         foreach (var node in scene.Nodes)
         {
             // Wide views only draw the dots that end up labelled; MustLabel ones are known now.
@@ -461,7 +463,9 @@ public sealed class DiagramRenderer(IFontLoader fontLoader) : IDiagramRenderer
                 // Its dot is not on the picture yet. If the spot is taken, it stays off.
                 var spot = node.DotBox.Grow(1);
                 if (placed.Any(spot.Intersects) || fixedObstacles.Any(spot.Intersects) || badgeBoxes.Any(spot.Intersects)
-                    || dots.Any(d => Vector2.Distance(new Vector2(d.X, d.Y), new Vector2(node.X, node.Y)) < d.Radius + node.Radius + 1))
+                    || dots.Any(d => Vector2.Distance(new Vector2(d.X, d.Y), new Vector2(node.X, node.Y)) < d.Radius + node.Radius + 1)
+                    || leaders.Any(l => SegmentHits(l.From, l.To, spot))
+                    || StealsALabel(node))
                 {
                     continue;
                 }
@@ -486,8 +490,7 @@ public sealed class DiagramRenderer(IFontLoader fontLoader) : IDiagramRenderer
                 // A name nearer another stop's square than its own is read as that stop's: on a
                 // section of close stops it put the end's name on the stop before it. Never beside the
                 // dot, then: a name that must be there goes further out, with a leader to its own dot.
-                var own = box.DistanceTo(node.X, node.Y);
-                if (dots.Any(other => !ReferenceEquals(other, node) && box.DistanceTo(other.X, other.Y) < own))
+                if (ReadsAsAnother(node, box, align, text))
                 {
                     continue;
                 }
@@ -506,7 +509,6 @@ public sealed class DiagramRenderer(IFontLoader fontLoader) : IDiagramRenderer
             {
                 var align = clear.X >= node.X ? TextAlign.Left : clear.Right <= node.X ? TextAlign.Right : TextAlign.Centre;
                 label = new PlacedLabel(clear, align, text, Leader: true);
-                scene.Occupancy.Mark(new Vector2(node.X, node.Y), clear.NearestPoint(node.X, node.Y));
             }
 
             if (label is null && must)
@@ -520,8 +522,6 @@ public sealed class DiagramRenderer(IFontLoader fontLoader) : IDiagramRenderer
                     {
                         var align = box.X >= node.X ? TextAlign.Left : box.Right <= node.X ? TextAlign.Right : TextAlign.Centre;
                         label = new PlacedLabel(box, align, text, Leader: true);
-                        // Whoever is placed after this should stay off the leader as off any line.
-                        scene.Occupancy.Mark(new Vector2(node.X, node.Y), box.NearestPoint(node.X, node.Y));
                     }
                 }
             }
@@ -529,6 +529,14 @@ public sealed class DiagramRenderer(IFontLoader fontLoader) : IDiagramRenderer
             if (label is null)
             {
                 continue;
+            }
+            if (label.Leader)
+            {
+                // Whoever is placed after this stays off the leader, as off any line and more so.
+                var from = new Vector2(node.X, node.Y);
+                var to = (Vector2)label.Box.NearestPoint(node.X, node.Y);
+                scene.Occupancy.Mark(from, to);
+                leaders.Add((from, to));
             }
             node.Label = label;
             placed.Add(label.Box);
@@ -555,6 +563,13 @@ public sealed class DiagramRenderer(IFontLoader fontLoader) : IDiagramRenderer
             }
             if (strictness <= 1)
             {
+                foreach (var (from, to) in leaders)
+                {
+                    if (SegmentHits(from, to, area))
+                    {
+                        return false;
+                    }
+                }
                 foreach (var obstacle in fixedObstacles)
                 {
                     if (area.Intersects(obstacle))
@@ -597,7 +612,9 @@ public sealed class DiagramRenderer(IFontLoader fontLoader) : IDiagramRenderer
                     var box = new Box(x, y, text.Width, text.Height);
                     var distance = box.DistanceTo(node.X, node.Y);
                     if (distance < clearance || distance > reach || distance >= bestDistance
-                        || !IsFree(box, node, strictness: 0) || scene.Occupancy.Count(box.Grow(1)) > 0)
+                        || !IsFree(box, node, strictness: 0) || scene.Occupancy.Count(box.Grow(1)) > 0
+                        || !LeaderIsClear(node, box, strictness: 0)
+                        || (!HasLeader(node, box) && ReadsAsAnother(node, box, AlignFor(box, node), text)))
                     {
                         continue;
                     }
@@ -607,6 +624,37 @@ public sealed class DiagramRenderer(IFontLoader fontLoader) : IDiagramRenderer
             }
             return best;
         }
+
+        // A leader runs through no other label and, while there is room, past no other stop. On a
+        // canvas with no room left (the last try), a name with a crossed leader beats no name.
+        bool LeaderIsClear(Node node, Box box, int strictness)
+        {
+            var from = new Vector2(node.X, node.Y);
+            var to = (Vector2)box.NearestPoint(node.X, node.Y);
+            if (strictness <= 1 && placed.Any(other => SegmentHits(from, to, other.Grow(LabelMargin))))
+            {
+                return false;
+            }
+            return strictness > 0 || !dots.Any(other => !ReferenceEquals(other, node) && SegmentHits(from, to, other.DotBox));
+        }
+
+        // Measured from where the name is read from — the middle of the side facing the dot — and from
+        // its nearest corner: a name nearer another stop's square either way is read as that stop's.
+        bool ReadsAsAnother(Node node, Box box, TextAlign align, LabelText text)
+        {
+            var anchor = Anchor(box, align, node, text.NameHeight);
+            var own = Vector2.Distance(anchor, new Vector2(node.X, node.Y));
+            var ownCorner = box.DistanceTo(node.X, node.Y);
+            return dots.Any(other => !ReferenceEquals(other, node)
+                && (box.DistanceTo(other.X, other.Y) < ownCorner || Vector2.Distance(anchor, new Vector2(other.X, other.Y)) < own));
+        }
+
+        // A name far enough out gets a leader to its dot (DrawLeaders): that says whose it is.
+        static bool HasLeader(Node node, Box box) => box.DistanceTo(node.X, node.Y) > node.Radius + LabelGap + 1;
+
+        // A dot drawn now beside a name placed earlier, nearer that name than its own stop is, takes it.
+        bool StealsALabel(Node node) => scene.Nodes.Any(other => other.Label is { } label && !ReferenceEquals(other, node)
+            && label.Box.DistanceTo(node.X, node.Y) < (label.Leader ? node.Radius + LabelGap : label.Box.DistanceTo(other.X, other.Y)));
 
         Box? NearestFreeBox(Node node, LabelText text, int strictness)
         {
@@ -620,7 +668,8 @@ public sealed class DiagramRenderer(IFontLoader fontLoader) : IDiagramRenderer
                 {
                     var box = new Box(x, y, text.Width, text.Height);
                     var distance = box.DistanceTo(node.X, node.Y);
-                    if (distance < clearance || distance >= bestDistance || !IsFree(box, node, strictness))
+                    if (distance < clearance || distance >= bestDistance || !IsFree(box, node, strictness) || !LeaderIsClear(node, box, strictness)
+                        || (strictness == 0 && !HasLeader(node, box) && ReadsAsAnother(node, box, AlignFor(box, node), text)))
                     {
                         continue;
                     }
@@ -630,6 +679,32 @@ public sealed class DiagramRenderer(IFontLoader fontLoader) : IDiagramRenderer
             }
             return best;
         }
+    }
+
+    private static TextAlign AlignFor(Box box, Node node) =>
+        box.X >= node.X ? TextAlign.Left : box.Right <= node.X ? TextAlign.Right : TextAlign.Centre;
+
+    /// <summary>The point a name is read from: the middle of its side towards the dot (left, right, top or bottom), level with the name's own line.</summary>
+    private static Vector2 Anchor(Box box, TextAlign align, Node node, float nameHeight) => align switch
+    {
+        TextAlign.Left => new Vector2(box.X, box.Y + nameHeight / 2),
+        TextAlign.Right => new Vector2(box.Right, box.Y + nameHeight / 2),
+        _ => new Vector2(box.X + box.W / 2, node.Y < box.Y ? box.Y : box.Bottom)
+    };
+
+    /// <summary>Whether a straight segment runs through a box, sampled every pixel.</summary>
+    private static bool SegmentHits(Vector2 from, Vector2 to, Box box)
+    {
+        var steps = Math.Max(1, (int)MathF.Ceiling(Vector2.Distance(from, to)));
+        for (var i = 0; i <= steps; i++)
+        {
+            var point = Vector2.Lerp(from, to, i / (float)steps);
+            if (box.Contains(point.X, point.Y))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     /// <summary>
