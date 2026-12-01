@@ -35,6 +35,9 @@ namespace OVDB_database.Database
         public DbSet<TrawellingInboxStatus> TrawellingInboxStatuses { get; set; }
         public DbSet<RefreshToken> RefreshTokens { get; set; }
         public DbSet<StationMergeIgnore> StationMergeIgnores { get; set; }
+        public DbSet<McpToken> McpTokens { get; set; }
+        public DbSet<McpChange> McpChanges { get; set; }
+        public DbSet<RouteRegionShare> RouteRegionShares { get; set; }
 
         protected override void OnConfiguring(DbContextOptionsBuilder options)
         {
@@ -87,6 +90,13 @@ namespace OVDB_database.Database
             modelBuilder.Entity<Operator>().HasMany(o => o.RunsTrainsInRegions).WithMany(r => r.OperatorsRunningTrains);
             modelBuilder.Entity<Operator>().HasMany(o => o.RestrictToRegions).WithMany(r => r.OperatorsRestrictedToRegion);
 
+            // A route's share in each of its regions goes with the route, and with the region.
+            modelBuilder.Entity<RouteRegionShare>(entity =>
+            {
+                entity.HasOne(s => s.Route).WithMany().HasForeignKey(s => s.RouteId).OnDelete(DeleteBehavior.Cascade);
+                entity.HasOne<Region>().WithMany().HasForeignKey(s => s.RegionId).OnDelete(DeleteBehavior.Cascade);
+            });
+
             // RefreshToken configuration
             modelBuilder.Entity<RefreshToken>(entity =>
             {
@@ -101,6 +111,27 @@ namespace OVDB_database.Database
                     .WithMany(u => u.RefreshTokens)
                     .HasForeignKey(e => e.UserId)
                     .OnDelete(DeleteBehavior.Cascade);
+            });
+
+            modelBuilder.Entity<McpToken>(entity =>
+            {
+                entity.HasOne(e => e.User)
+                    .WithMany()
+                    .HasForeignKey(e => e.UserId)
+                    .OnDelete(DeleteBehavior.Cascade);
+            });
+
+            modelBuilder.Entity<McpChange>(entity =>
+            {
+                entity.HasOne(e => e.User)
+                    .WithMany()
+                    .HasForeignKey(e => e.UserId)
+                    .OnDelete(DeleteBehavior.Cascade);
+                // The log outlives the token that wrote it.
+                entity.HasOne(e => e.Token)
+                    .WithMany()
+                    .HasForeignKey(e => e.TokenId)
+                    .OnDelete(DeleteBehavior.SetNull);
             });
 
             // User entity configuration

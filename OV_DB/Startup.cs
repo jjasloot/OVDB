@@ -5,6 +5,7 @@ using Microsoft.AspNetCore.SpaServices.AngularCli;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Microsoft.IdentityModel.Tokens;
 using Microsoft.OData.Edm;
@@ -20,6 +21,7 @@ using System.Text;
 using System.Threading.Tasks;
 using OV_DB.Services;
 using OV_DB.Hubs;
+using OV_DB.Mcp;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.AspNetCore.RateLimiting;
@@ -180,6 +182,8 @@ namespace OV_DB
             services.AddScoped<ITrainlogExportService, TrainlogExportService>();
             services.AddScoped<IAchievementService, AchievementService>();
             services.AddScoped<IStationVisitService, StationVisitService>();
+            services.AddScoped<IRouteInstanceService, RouteInstanceService>();
+            services.AddScoped<IRouteImportService, RouteImportService>();
             services.AddScoped<IStationTripMatcher, StationTripMatcher>();
             services.AddScoped<IStationSuggestionService, StationSuggestionService>();
             // Singleton so the ~65 MB route/station index is built once and shared, then dropped
@@ -232,6 +236,10 @@ namespace OV_DB
             services.AddKeyedSingleton<Microsoft.Extensions.Caching.Memory.IMemoryCache>("OsmCache",
                 (_, _) => new Microsoft.Extensions.Caching.Memory.MemoryCache(
                     new Microsoft.Extensions.Caching.Memory.MemoryCacheOptions { SizeLimit = 100_000 }));
+            // Finding and reading lines in OpenStreetMap, for the web importer and the MCP tools.
+            // Singleton: it holds the per-user lookup budget of its limited callers.
+            services.TryAddSingleton(TimeProvider.System);
+            services.AddSingleton<IOsmLineService, OsmLineService>();
 
             // Throttle unauthenticated, guessable endpoints (login, refresh, register,
             // sharing-link name lookup) per client IP to blunt brute force / enumeration.
@@ -258,8 +266,12 @@ namespace OV_DB
             services.Configure<ForwardedHeadersOptions>(options => ConfigureForwardedHeaders(
                 options, Configuration.GetSection("ForwardedHeaders:KnownProxies").Get<string[]>()));
 
+            services.AddOvdbMcp(Configuration);
+
             services.AddHostedService<UpdateRegionService>();
             services.AddHostedService<RefreshRoutesService>();
+            // Catches up the routes whose share per region was never measured; stops when done.
+            services.AddHostedService<RouteRegionSharesBackfillService>();
 
             NetTopologySuite.NtsGeometryServices.Instance = new NetTopologySuite.NtsGeometryServices(
    NetTopologySuite.Geometries.GeometryOverlay.NG);
@@ -306,6 +318,7 @@ namespace OV_DB
                 r.MapHub<TraewellingHub>("/traewellingHub");
                 r.MapHub<StationsHub>("/stationsHub");
                 r.MapControllers();
+                r.MapOvdbMcp(Configuration);
                 if (env.IsDevelopment())
                 {
                     r.MapSwagger();

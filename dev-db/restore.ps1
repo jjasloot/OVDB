@@ -19,4 +19,11 @@ docker exec ovdb-dev-db sh -c "mariadb -uroot -povdb-dev-root --default-characte
 if ($LASTEXITCODE -ne 0) {
     Write-Error "Restore failed"
 }
-Write-Host "Done. Local dev database is a byte-faithful copy of the dump."
+# The copy must not act on production's Träwelling connection: see the comment in this file.
+Write-Host "Forgetting production's Träwelling tokens and webhook in the copy..."
+docker cp (Join-Path $PSScriptRoot "forget-production-traewelling.sql") ovdb-dev-db:/tmp/forget-production-traewelling.sql
+docker exec ovdb-dev-db sh -c "mariadb -uroot -povdb-dev-root ovdb < /tmp/forget-production-traewelling.sql && rm -f /tmp/forget-production-traewelling.sql"
+if ($LASTEXITCODE -ne 0) {
+    Write-Error "Could not clear the Träwelling tokens: do not start the app on this copy until they are"
+}
+Write-Host "Done. Local dev database is a copy of the dump, without production's Träwelling tokens and webhook."

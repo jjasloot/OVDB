@@ -48,6 +48,26 @@ namespace OV_DB.Services
         Task<TrawellingTripsResponse> GetOptimizedTripsAsync(User user, int page = 1, bool refresh = false, System.Threading.CancellationToken cancellationToken = default);
 
         /// <summary>
+        /// The unimported list exactly as it is stored: no sweep, no call to Träwelling, nothing
+        /// written. For readers that must not act on the user's Träwelling account (the MCP
+        /// server) — so a status whose stored payload cannot be mapped is counted, not repaired.
+        /// </summary>
+        /// <returns>The newest <paramref name="limit"/> trips, how many are pending in all, and how many of the rows read could not be shown.</returns>
+        Task<(List<TrawellingTripDto> Trips, int Total, int Unreadable)> GetStoredInboxAsync(int userId, int limit, System.Threading.CancellationToken cancellationToken = default);
+
+        /// <summary>
+        /// The same, for check-ins departing within a window (UTC; either end open). Reads what
+        /// OVDB stored and never calls Träwelling.
+        /// </summary>
+        Task<(List<TrawellingTripDto> Trips, int Total, int Unreadable)> GetStoredCheckInsAsync(int userId, DateTime? departureFromUtc, DateTime? departureUntilUtc, int limit, System.Threading.CancellationToken cancellationToken = default);
+
+        /// <summary>
+        /// One pending check-in from the stored inbox, with its row as stored; null when it is not
+        /// there (never received, already imported, ignored, or unreadable). Never calls Träwelling.
+        /// </summary>
+        Task<(TrawellingTripDto Trip, TrawellingInboxStatus Row)?> GetStoredCheckInAsync(int userId, TraewellingStatusKey key, System.Threading.CancellationToken cancellationToken = default);
+
+        /// <summary>
         /// Reconcile the local inbox with the Träwelling statuses API: adds unknown statuses
         /// as pending, removes pending rows that were deleted upstream.
         /// </summary>
@@ -70,6 +90,13 @@ namespace OV_DB.Services
         /// </summary>
         /// <param name="user">User to list conflicts for</param>
         Task<List<TrawellingConflictDto>> GetConflictsAsync(User user);
+
+        /// <summary>
+        /// One open conflict (changed or deleted upstream) as the conflict card shows it, with its
+        /// stored row; null when there is none or its trip is gone. Reads only — unlike
+        /// <see cref="GetConflictsAsync"/>, it clears nothing.
+        /// </summary>
+        Task<(TrawellingConflictDto Conflict, TrawellingInboxStatus Row)?> GetStoredConflictAsync(int userId, TraewellingStatusKey key, System.Threading.CancellationToken cancellationToken = default);
 
         /// <summary>
         /// Apply the upstream time changes of a ChangedAfterImport conflict to the linked

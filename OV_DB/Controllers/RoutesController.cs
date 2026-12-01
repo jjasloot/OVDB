@@ -345,6 +345,14 @@ namespace OV_DB.Controllers
                 var existingMapIds = dbRoute.RouteMaps.Select(rm => rm.MapId).ToHashSet();
                 var toAdd = selectedOwnedMapIds.Where(m => !existingMapIds.Contains(m)).ToList();
 
+                // A route on none of the caller's maps is no longer theirs: it and every trip on it
+                // would drop out of their lists and statistics without anything having been deleted.
+                var staysOn = dbRoute.RouteMaps.Count(rm => ownedMapIds.Contains(rm.MapId)) - toDelete.Count + toAdd.Count;
+                if (staysOn == 0)
+                {
+                    return BadRequest("A route has to stay on at least one of your maps. To get rid of it, delete the route.");
+                }
+
                 if (toDelete.Any())
                 {
                     _context.RoutesMaps.RemoveRange(toDelete);
@@ -799,26 +807,18 @@ namespace OV_DB.Controllers
 
         // DELETE: api/RoutesAPI/5
         [HttpDelete("{id}")]
-        public async Task<ActionResult<Route>> DeleteRoute(int id)
+        public async Task<ActionResult<Route>> DeleteRoute(int id, [FromServices] IRouteImportService routeImportService)
         {
             var userIdClaim = User.GetUserId();
             if (userIdClaim < 0)
             {
                 return Forbid();
             }
-            var route = await _context.Routes
-                .Where(r => r.RouteMaps.Any(rm => rm.Map.UserId == userIdClaim))
-                .SingleOrDefaultAsync(r => r.RouteId == id);
+            var route = await routeImportService.DeleteAsync(userIdClaim, id);
             if (route == null)
             {
                 return NotFound();
             }
-            var routeMaps = await _context.RoutesMaps.Where(rm => rm.RouteId == id).ToListAsync();
-            _context.RoutesMaps.RemoveRange(routeMaps);
-
-            _context.Routes.Remove(route);
-            await _context.SaveChangesAsync();
-
             return route;
         }
 
@@ -1034,207 +1034,35 @@ namespace OV_DB.Controllers
         }
 
         [HttpPut("instances")]
-        public async Task<ActionResult> UpdateInstance([FromBody] RouteInstanceUpdate update, [FromServices] IStationSuggestionService suggestionService)
+        public async Task<ActionResult> UpdateInstance([FromBody] RouteInstanceUpdate update, [FromServices] IStationSuggestionService suggestionService, [FromServices] IRouteInstanceService routeInstanceService)
         {
             var userIdClaim = User.GetUserId();
             if (userIdClaim < 0)
             {
                 return Forbid();
             }
-            // Ownership only. Pulling the route in with every trip it has ever had attached — each
-            // row carrying a copy of the route's geometry, which is megabytes on a long line — was
-            // most of what made saving one trip feel slow.
-            var routeExists = await _context.Routes
-                .AnyAsync(r => r.RouteId == update.RouteId && r.RouteMaps.Any(rm => rm.Map.UserId == userIdClaim));
-
-            if (!routeExists)
+            var saved = await routeInstanceService.SaveAsync(userIdClaim, update);
+            if (saved.Status == RouteInstanceSaveStatus.RouteNotFound)
             {
                 return NotFound();
             }
-
-            // Only the caller's own maps: the ids come from the request, and an unchecked id would
-            // put this trip on someone else's (possibly public) map.
-            var requestedMapIds = (update.RouteInstanceMaps ?? new List<RouteInstanceMap>()).Select(m => m.MapId).Distinct().ToList();
-            var mapIds = await _context.Maps
-                .Where(m => m.UserId == userIdClaim && requestedMapIds.Contains(m.MapId))
-                .Select(m => m.MapId)
-                .ToListAsync();
-
-            // Read at most once, and only if a duration is actually computed: the timezone lookup
-            // wants the first and last coordinate, and the geometry is expensive to fetch for
-            // nothing.
-            // Fully qualified: SharpKml.Dom is in scope here and has a LineString of its own.
-            NetTopologySuite.Geometries.LineString geometry = null;
-            var geometryRead = false;
-            async Task<NetTopologySuite.Geometries.LineString> RouteGeometryAsync()
+            if (saved.Status == RouteInstanceSaveStatus.AlreadyImported)
             {
-                if (!geometryRead)
-                {
-                    geometry = await _context.Routes
-                        .Where(r => r.RouteId == update.RouteId)
-                        .Select(r => r.LineString)
-                        .SingleOrDefaultAsync();
-                    geometryRead = true;
-                }
-                return geometry;
+                return Conflict("This check-in has already been imported");
             }
-
-            // A newly created instance only gets its id once saved, and the caller needs it to date
-            // any station suggestions against the trip it just imported.
-            RouteInstance savedInstance = null;
-
-            // The Träwelling status this trip imports, if any. Both ids, and the payload, come from its
-            // inbox row, which is deleted once the trip is saved.
-            var statusKey = TraewellingStatusKey.Parse(update.TraewellingStatusId);
-            string statusPayload = null;
-            if (!statusKey.IsEmpty)
-            {
-                var inboxRow = await _context.TrawellingInboxStatuses
-                    .Where(s => s.UserId == userIdClaim)
-                    .WhereStatus(statusKey)
-                    .Select(s => new { s.TrawellingStatusId, s.TrawellingStatusUuid, s.PayloadJson })
-                    .FirstOrDefaultAsync();
-                if (inboxRow != null)
-                {
-                    statusKey = new TraewellingStatusKey(inboxRow.TrawellingStatusId, inboxRow.TrawellingStatusUuid);
-                    statusPayload = inboxRow.PayloadJson;
-                }
-            }
-
-            if (update.RouteInstanceId.HasValue)
-            {
-                var current = await _context.RouteInstances
-                    .Where(ri => ri.RouteInstanceId == update.RouteInstanceId.Value && ri.RouteId == update.RouteId)
-                    .Include(ri => ri.RouteInstanceProperties)
-                    .Include(ri => ri.RouteInstanceMaps)
-                    .AsSplitQuery()
-                    .SingleOrDefaultAsync();
-                savedInstance = current;
-                if (current != null)
-                {
-                    current.Date = update.Date;
-                    current.StartTime = update.StartTime;
-                    current.EndTime = update.EndTime;
-                    current.ScheduledStartTime = update.ScheduledStartTime;
-                    current.ScheduledEndTime = update.ScheduledEndTime;
-
-                    // Calculate and store duration if both start and end times are provided
-                    if (current.StartTime.HasValue && current.EndTime.HasValue)
-                    {
-                        current.DurationHours = _timezoneService.CalculateDurationInHours(
-                            current.StartTime.Value,
-                            current.EndTime.Value,
-                            await RouteGeometryAsync());
-                    }
-                    else
-                    {
-                        current.DurationHours = null;
-                    }
-
-                    var toDelete = current.RouteInstanceProperties.Where(ri => !update.RouteInstanceProperties.Any(uri => uri.RouteInstancePropertyId == ri.RouteInstancePropertyId)).ToList();
-                    current.RouteInstanceProperties = current.RouteInstanceProperties.Where(ri => !toDelete.Any(dri => dri.RouteInstancePropertyId == ri.RouteInstancePropertyId)).ToList();
-
-                    update.RouteInstanceProperties.ForEach(rip =>
-                    {
-                        if (rip.RouteInstancePropertyId.HasValue)
-                        {
-                            var currentProp = current.RouteInstanceProperties.Single(rp => rp.RouteInstancePropertyId == rip.RouteInstancePropertyId);
-                            currentProp.Key = rip.Key;
-                            currentProp.Bool = rip.Bool;
-                            currentProp.Value = rip.Value;
-                        }
-                        else
-                        {
-                            current.RouteInstanceProperties.Add(new RouteInstanceProperty
-                            {
-                                Key = rip.Key,
-                                Bool = rip.Bool,
-                                Value = rip.Value
-                            });
-                        }
-                    });
-
-                    current.RouteInstanceMaps = current.RouteInstanceMaps.Where(ri => mapIds.Contains(ri.MapId)).ToList();
-                    mapIds.Where(id => !current.RouteInstanceMaps.Any(ri => ri.MapId == id)).ToList()
-                        .ForEach(id => current.RouteInstanceMaps.Add(new RouteInstanceMap { MapId = id }));
-
-                    if (!statusKey.IsEmpty)
-                    {
-                        current.TrawellingStatusId = statusKey.Id;
-                        current.TrawellingStatusUuid = statusKey.Uuid;
-                    }
-
-                }
-            }
-            else
-            {
-                // A double-click or a second tab must not import the same check-in twice: later
-                // updates and deletes from Träwelling would only ever reach one of the copies.
-                if (!statusKey.IsEmpty && await _context.RouteInstances.WhereStatus(statusKey).AnyAsync(ri =>
-                        (ri.RouteInstanceMaps.Any(rim => rim.Map.UserId == userIdClaim) || ri.Route.RouteMaps.Any(rm => rm.Map.UserId == userIdClaim))))
-                {
-                    return Conflict("This check-in has already been imported");
-                }
-
-                var newInstance = new RouteInstance
-                {
-                    RouteId = update.RouteId,
-                    Date = update.Date,
-                    StartTime = update.StartTime,
-                    EndTime = update.EndTime,
-                    ScheduledStartTime = update.ScheduledStartTime,
-                    ScheduledEndTime = update.ScheduledEndTime,
-                    TrawellingStatusId = statusKey.Id,
-                    TrawellingStatusUuid = statusKey.Uuid,
-                };
-
-                // Calculate and store duration if both start and end times are provided
-                if (newInstance.StartTime.HasValue && newInstance.EndTime.HasValue)
-                {
-                    newInstance.DurationHours = _timezoneService.CalculateDurationInHours(
-                        newInstance.StartTime.Value,
-                        newInstance.EndTime.Value,
-                        await RouteGeometryAsync());
-                }
-
-                newInstance.RouteInstanceProperties = new List<RouteInstanceProperty>();
-                update.RouteInstanceProperties.ForEach(rip =>
-                {
-                    newInstance.RouteInstanceProperties.Add(
-                        new RouteInstanceProperty
-                        {
-                            Key = rip.Key,
-                            Bool = rip.Bool,
-                            Value = rip.Value
-                        });
-                });
-                newInstance.RouteInstanceMaps = mapIds.Select(id => new RouteInstanceMap { MapId = id }).ToList();
-                _context.RouteInstances.Add(newInstance);
-                savedInstance = newInstance;
-            }
-            await _context.SaveChangesAsync();
 
             var suggestions = StationSuggestionResult.Nothing;
-            if (!statusKey.IsEmpty)
+            if (!saved.StatusKey.IsEmpty)
             {
                 // This is the import moment, and the only place the calling pattern is worth
                 // fetching: the inbox row held the check-in payload, so the trip id is free.
-                var payload = statusPayload;
-
-                // The status is imported now; its Träwelling inbox row is no longer pending.
-                // Before the suggestions rather than after: the trip is saved either way, and the
-                // fetch below can be abandoned — if the client has gone, skipping this would leave
-                // an imported trip sitting in the inbox pretending it still needs importing.
-                await _context.TrawellingInboxStatuses
-                    .Where(s => s.UserId == userIdClaim)
-                    .WhereStatus(statusKey)
-                    .ExecuteDeleteAsync();
-
+                // The trip is saved and its inbox row gone by now, so a client that has left
+                // only abandons this fetch.
                 var user = await _context.Users.SingleOrDefaultAsync(u => u.Id == userIdClaim);
-                if (payload != null && user != null)
+                if (saved.StatusPayload != null && user != null)
                 {
                     suggestions = await suggestionService.FromTrawellingStatusAsync(
-                        user, payload, HttpContext.RequestAborted);
+                        user, saved.StatusPayload, HttpContext.RequestAborted);
                 }
             }
 
@@ -1243,7 +1071,7 @@ namespace OV_DB.Controllers
             // instance id rides along because a suggestion is dated from the trip it came from.
             return Ok(new
             {
-                routeInstanceId = savedInstance?.RouteInstanceId,
+                routeInstanceId = saved.Instance?.RouteInstanceId,
                 stationSuggestions = suggestions.Stations,
                 // So the page can say the pattern went unread, rather than silently offering
                 // nothing and leaving it looking like there was nothing to offer.
@@ -1253,26 +1081,14 @@ namespace OV_DB.Controllers
 
 
         [HttpDelete("instances/{id:int}")]
-        public async Task<ActionResult> DeleteInstance(int id)
+        public async Task<ActionResult> DeleteInstance(int id, [FromServices] IRouteInstanceService routeInstanceService)
         {
             var userIdClaim = User.GetUserId();
             if (userIdClaim < 0)
             {
                 return Forbid();
             }
-            var routeInstance = await _context.RouteInstances
-                .Where(r => r.RouteInstanceId == id && r.Route.RouteMaps.Any(rm => rm.Map.UserId == userIdClaim))
-                .SingleOrDefaultAsync();
-
-            if (routeInstance == null)
-            {
-                return NotFound();
-            }
-
-            _context.RouteInstances.Remove(routeInstance);
-            await _context.SaveChangesAsync();
-
-            return Ok();
+            return await routeInstanceService.DeleteAsync(userIdClaim, id) ? Ok() : NotFound();
         }
 
         [HttpGet("instances/tags/autocomplete")]

@@ -637,6 +637,10 @@ namespace OV_DB.Models
     public class TrawellingStopoverDto
     {
         public string Name { get; set; }
+
+        // Where Träwelling places the station, when it says
+        public double? Latitude { get; set; }
+        public double? Longitude { get; set; }
         
         // Scheduled times (local timezone)
         public DateTime? ArrivalScheduled { get; set; }

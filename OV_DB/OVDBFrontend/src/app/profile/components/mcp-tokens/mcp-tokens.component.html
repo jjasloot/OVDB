@@ -1,0 +1,193 @@
+@if (enabled()) {
+<mat-card class="mcp-card">
+  <mat-card-header>
+    <mat-card-title>{{ 'PROFILE.MCP_TITLE' | translate }}</mat-card-title>
+  </mat-card-header>
+  <mat-card-content>
+    <div class="mcp-info">
+      <mat-icon>smart_toy</mat-icon>
+      <div class="mcp-text">
+        <p>{{ 'PROFILE.MCP_EXPLANATION' | translate }}</p>
+        <p>{{ 'PROFILE.MCP_EXPLANATION_TOKENS' | translate }}</p>
+      </div>
+    </div>
+
+    <!-- Endpoint -->
+    <div class="mcp-endpoint">
+      <span class="field-label">{{ 'PROFILE.MCP_ENDPOINT' | translate }}</span>
+      <div class="copy-row">
+        <code class="copy-value">{{ endpointUrl }}</code>
+        <button type="button" mat-icon-button
+          (click)="copy(endpointUrl, 'PROFILE.MCP_ENDPOINT_COPIED')"
+          [matTooltip]="'PROFILE.MCP_COPY_ENDPOINT' | translate"
+          [attr.aria-label]="'PROFILE.MCP_COPY_ENDPOINT' | translate">
+          <mat-icon>content_copy</mat-icon>
+        </button>
+      </div>
+    </div>
+
+    <!-- Tokens -->
+    @if (loading()) {
+    <div class="loading-container">
+      <mat-spinner diameter="24"></mat-spinner>
+      <span>{{ 'PROFILE.MCP_LOADING_TOKENS' | translate }}</span>
+    </div>
+    } @else if (sortedTokens().length === 0) {
+    <p class="no-tokens">{{ 'PROFILE.MCP_NO_TOKENS' | translate }}</p>
+    } @else {
+    <div class="token-list">
+      @for (token of sortedTokens(); track token.id) {
+      <div class="token-row">
+        <mat-icon class="token-icon">key</mat-icon>
+        <div class="token-details">
+          <div class="token-title">
+            <span class="token-name">{{ token.name }}</span>
+            <span class="scope-badge" [class.scope-write]="token.canWrite">
+              {{ (token.canWrite ? 'PROFILE.MCP_READ_WRITE' : 'PROFILE.MCP_READ_ONLY') | translate }}
+            </span>
+            @if (token.confirmInClient) {
+            <span class="scope-badge">{{ 'PROFILE.MCP_CONFIRMS_IN_CLIENT' | translate }}</span>
+            }
+          </div>
+          <div class="token-meta">
+            <code class="token-prefix">{{ token.prefix }}…</code>
+            <span>{{ 'PROFILE.CREATED' | translate }}: {{ formatDate(token.createdAt) }}</span>
+            @if (token.lastUsedAt; as lastUsedAt) {
+            <span>{{ 'PROFILE.MCP_LAST_USED' | translate }}: {{ formatDate(lastUsedAt) }}</span>
+            } @else {
+            <span>{{ 'PROFILE.MCP_NEVER_USED' | translate }}</span>
+            }
+          </div>
+        </div>
+        <button type="button" mat-icon-button color="warn"
+          (click)="revokeToken(token)"
+          [disabled]="revokingId() === token.id"
+          [matTooltip]="'PROFILE.MCP_REVOKE_TOKEN' | translate"
+          [attr.aria-label]="'PROFILE.MCP_REVOKE_TOKEN' | translate">
+          @if (revokingId() === token.id) {
+          <mat-spinner diameter="20"></mat-spinner>
+          } @else {
+          <mat-icon>delete</mat-icon>
+          }
+        </button>
+      </div>
+      @if (!$last) {
+      <mat-divider></mat-divider>
+      }
+      }
+    </div>
+    }
+
+    <!-- New token -->
+    <div class="new-token-form">
+      <h3 class="form-title">{{ 'PROFILE.MCP_NEW_TOKEN' | translate }}</h3>
+      @if (limitReached()) {
+      <p class="limit-reached">{{ 'PROFILE.MCP_TOKEN_LIMIT_REACHED' | translate: { max: maxTokens } }}</p>
+      } @else {
+      <div class="form-row">
+        <mat-form-field class="name-field">
+          <mat-label>{{ 'PROFILE.MCP_TOKEN_NAME' | translate }}</mat-label>
+          <input matInput
+            [formControl]="nameControl"
+            [attr.maxlength]="maxNameLength"
+            [placeholder]="'PROFILE.MCP_TOKEN_NAME_PLACEHOLDER' | translate"
+            autocomplete="off"
+            (keydown.enter)="createToken()">
+          <mat-hint align="end">{{ nameValue().length }}/{{ maxNameLength }}</mat-hint>
+          @if (nameControl.hasError('required')) {
+          <mat-error>{{ 'PROFILE.MCP_TOKEN_NAME_REQUIRED' | translate }}</mat-error>
+          }
+        </mat-form-field>
+        <button type="button" mat-raised-button color="primary" class="create-button"
+          (click)="createToken()"
+          [disabled]="!canCreate()">
+          @if (creating()) {
+          <mat-spinner diameter="20"></mat-spinner>
+          } @else {
+          <mat-icon>add</mat-icon>
+          }
+          {{ 'PROFILE.MCP_CREATE_TOKEN' | translate }}
+        </button>
+      </div>
+      <mat-checkbox [formControl]="canWriteControl" class="write-checkbox">
+        {{ 'PROFILE.MCP_ALLOW_WRITE' | translate }}
+      </mat-checkbox>
+      <p class="write-hint">{{ 'PROFILE.MCP_ALLOW_WRITE_HINT' | translate }}</p>
+      <mat-checkbox [formControl]="confirmInClientControl" class="write-checkbox confirm-checkbox">
+        {{ 'PROFILE.MCP_CONFIRM_IN_CLIENT' | translate }}
+      </mat-checkbox>
+      <p class="write-hint confirm-hint">{{ 'PROFILE.MCP_CONFIRM_IN_CLIENT_HINT' | translate }}</p>
+      }
+    </div>
+
+    <!-- The new token, shown this once -->
+    @if (createdToken(); as created) {
+    <div class="created-panel" role="status">
+      <div class="created-header">
+        <mat-icon>check_circle</mat-icon>
+        <strong>{{ 'PROFILE.MCP_TOKEN_CREATED' | translate: { name: created.name } }}</strong>
+      </div>
+
+      <div class="copy-row">
+        <code class="copy-value">{{ created.token }}</code>
+        <button type="button" mat-icon-button
+          (click)="copy(created.token, 'PROFILE.MCP_TOKEN_COPIED')"
+          [matTooltip]="'PROFILE.MCP_COPY_TOKEN' | translate"
+          [attr.aria-label]="'PROFILE.MCP_COPY_TOKEN' | translate">
+          <mat-icon>content_copy</mat-icon>
+        </button>
+      </div>
+
+      <p class="created-warning">
+        <mat-icon>warning</mat-icon>
+        <span>{{ 'PROFILE.MCP_TOKEN_SHOWN_ONCE' | translate }}</span>
+      </p>
+
+      <span class="field-label">{{ 'PROFILE.MCP_COMMAND_INTRO' | translate }}</span>
+      <div class="copy-row">
+        <code class="copy-value">{{ command() }}</code>
+        <button type="button" mat-icon-button
+          (click)="copy(command(), 'PROFILE.MCP_COMMAND_COPIED')"
+          [matTooltip]="'PROFILE.MCP_COPY_COMMAND' | translate"
+          [attr.aria-label]="'PROFILE.MCP_COPY_COMMAND' | translate">
+          <mat-icon>content_copy</mat-icon>
+        </button>
+      </div>
+
+      <div class="created-actions">
+        <button type="button" mat-stroked-button (click)="dismissCreated()">
+          {{ 'PROFILE.MCP_DISMISS' | translate }}
+        </button>
+      </div>
+    </div>
+    }
+
+    <!-- What assistants changed -->
+    @if (changes().length > 0) {
+    <div class="change-log">
+      <h3 class="form-title">{{ 'PROFILE.MCP_CHANGES_TITLE' | translate }}</h3>
+      <p class="write-hint">{{ 'PROFILE.MCP_CHANGES_EXPLANATION' | translate }}</p>
+      @for (change of changes(); track change.id) {
+      <div class="change-row">
+        <span class="scope-badge" [class]="'change-' + change.status">
+          {{ ('PROFILE.MCP_CHANGE_STATUS.' + change.status) | translate }}
+        </span>
+        <div class="change-details">
+          <span class="change-summary">{{ change.summary }}</span>
+          <div class="token-meta">
+            <span>{{ formatDate(change.appliedAt ?? change.createdAt) }}</span>
+            @if (change.tokenName; as tokenName) {
+            <span>{{ 'PROFILE.MCP_CHANGE_BY' | translate: { name: tokenName } }}</span>
+            }
+            @if (change.undoneAt; as undoneAt) {
+            <span>{{ 'PROFILE.MCP_CHANGE_UNDONE_ON' | translate }}: {{ formatDate(undoneAt) }}</span>
+            }
+          </div>
+        </div>
+      </div>
+      }
+    </div>
+    }
+  </mat-card-content>
+</mat-card>
+}

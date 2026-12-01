@@ -36,6 +36,7 @@ import { Replay, StationReplay } from "../models/replay.model";
 import { Achievements } from "../models/achievements.model";
 import { Features } from "../models/features.model";
 import { UserProfile, UpdateProfile, ChangePassword, TraewellingTagMapping, TrainlogOperatorMapping } from "../models/user-profile.model";
+import { McpToken, CreateMcpToken, CreatedMcpToken, McpChange } from "../models/mcp-token.model";
 import { RouteInstanceListResponseDTO } from "../models/routeInstanceList.model";
 import { 
   TrawellingConnectionStatus, 
@@ -775,6 +776,34 @@ export class ApiService {
     return this.httpClient.post(
       environment.backend + "api/user/change-password",
       changePassword
+    );
+  }
+
+  // MCP access tokens (profile page)
+  getMcpTokens(): Observable<McpToken[]> {
+    return this.httpClient.get<McpToken[]>(
+      environment.backend + "api/mcptokens"
+    );
+  }
+
+  /** The response carries the token itself; the server never sends it again. */
+  createMcpToken(token: CreateMcpToken): Observable<CreatedMcpToken> {
+    return this.httpClient.post<CreatedMcpToken>(
+      environment.backend + "api/mcptokens",
+      token
+    );
+  }
+
+  revokeMcpToken(id: number): Observable<void> {
+    return this.httpClient.delete<void>(
+      environment.backend + "api/mcptokens/" + id
+    );
+  }
+
+  /** What assistants prepared, saved and undid through the MCP server, newest first. */
+  getMcpChanges(): Observable<McpChange[]> {
+    return this.httpClient.get<McpChange[]>(
+      environment.backend + "api/mcptokens/changes"
     );
   }
 

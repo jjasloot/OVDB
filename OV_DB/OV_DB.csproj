@@ -26,6 +26,7 @@
       <PrivateAssets>all</PrivateAssets>
     </PackageReference>
     <PackageReference Include="Microsoft.IdentityModel.Protocols.OpenIdConnect" Version="8.22.0" />
+    <PackageReference Include="ModelContextProtocol.AspNetCore" Version="2.4.0" />
     <PackageReference Include="NetTopologySuite" Version="2.6.0" />
     <PackageReference Include="NetTopologySuite.IO.GeoJSON" Version="4.0.0" />
     <PackageReference Include="NetTopologySuite.IO.GeoJSON4STJ" Version="4.0.0" />
@@ -50,6 +51,12 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\OVDB_database\OVDB_database.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- The frontend's translations, so the MCP server can name achievements the way the app
+         does (the names live only there). Read by OV_DB.Mcp.AchievementTexts. -->
+    <EmbeddedResource Include="$(SpaRoot)src\assets\i18n\en.json" LogicalName="OV_DB.i18n.en.json" />
+    <EmbeddedResource Include="$(SpaRoot)src\assets\i18n\nl.json" LogicalName="OV_DB.i18n.nl.json" />
   </ItemGroup>
   <ItemGroup>
     <None Update="Assets\Fonts\Ubuntu-Regular.ttf">

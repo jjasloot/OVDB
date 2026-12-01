@@ -249,11 +249,7 @@ namespace OV_DB.Services
                 await SweepInboxAsync(user, refresh ? TrawellingSweepMode.Force : TrawellingSweepMode.WhenStale, cancellationToken: cancellationToken);
 
                 const int pageSize = 15;
-                var query = _dbContext.TrawellingInboxStatuses
-                    .Where(s => s.UserId == user.Id && s.State == TrawellingInboxState.Pending)
-                    .OrderByDescending(s => s.DepartureAt)
-                    .ThenByDescending(s => s.TrawellingStatusId)
-                    .ThenByDescending(s => s.Id); // UUID-only rows have no number to order by
+                var query = PendingInbox(user.Id);
 
                 var totalCount = await query.CountAsync();
                 var rows = await query
@@ -335,6 +331,87 @@ namespace OV_DB.Services
             }
         }
 
+        /// <summary>The unimported list's rows, newest departure first — the one definition of that order.</summary>
+        private IOrderedQueryable<TrawellingInboxStatus> PendingInbox(int userId) =>
+            _dbContext.TrawellingInboxStatuses
+                .Where(s => s.UserId == userId && s.State == TrawellingInboxState.Pending)
+                .OrderByDescending(s => s.DepartureAt)
+                .ThenByDescending(s => s.TrawellingStatusId)
+                .ThenByDescending(s => s.Id); // UUID-only rows have no number to order by
+
+        public Task<(List<TrawellingTripDto> Trips, int Total, int Unreadable)> GetStoredInboxAsync(int userId, int limit, CancellationToken cancellationToken = default) =>
+            GetStoredCheckInsAsync(userId, null, null, limit, cancellationToken);
+
+        public async Task<(TrawellingTripDto Trip, TrawellingInboxStatus Row)?> GetStoredCheckInAsync(int userId, TraewellingStatusKey key, CancellationToken cancellationToken = default)
+        {
+            if (key.IsEmpty)
+            {
+                return null;
+            }
+            var row = await PendingInbox(userId).AsNoTracking().WhereStatus(key).FirstOrDefaultAsync(cancellationToken);
+            if (row == null)
+            {
+                return null;
+            }
+            try
+            {
+                var status = JsonConvert.DeserializeObject<TrawellingStatus>(row.PayloadJson);
+                var trip = status == null ? null : await _mapper.MapStatusToTripDtoAsync(status);
+                if (trip == null)
+                {
+                    return null;
+                }
+                trip.Id = TraewellingStatusKey.Of(row).ToString();
+                return (trip, row);
+            }
+            catch (JsonException)
+            {
+                return null;
+            }
+        }
+
+        public async Task<(List<TrawellingTripDto> Trips, int Total, int Unreadable)> GetStoredCheckInsAsync(int userId, DateTime? departureFromUtc, DateTime? departureUntilUtc, int limit, CancellationToken cancellationToken = default)
+        {
+            IQueryable<TrawellingInboxStatus> query = PendingInbox(userId).AsNoTracking();
+            if (departureFromUtc is { } from)
+            {
+                query = query.Where(s => s.DepartureAt >= from);
+            }
+            if (departureUntilUtc is { } until)
+            {
+                query = query.Where(s => s.DepartureAt < until);
+            }
+            var total = await query.CountAsync(cancellationToken);
+            var rows = await query.Take(limit).ToListAsync(cancellationToken);
+
+            var trips = new List<TrawellingTripDto>(rows.Count);
+            var unreadable = 0;
+            foreach (var row in rows)
+            {
+                TrawellingTripDto trip = null;
+                try
+                {
+                    var status = JsonConvert.DeserializeObject<TrawellingStatus>(row.PayloadJson);
+                    trip = status == null ? null : await _mapper.MapStatusToTripDtoAsync(status);
+                }
+                catch (JsonException)
+                {
+                    // Counted below. The app's own list refetches such a row from Träwelling;
+                    // this reader deliberately does not.
+                }
+
+                if (trip == null)
+                {
+                    unreadable++;
+                    continue;
+                }
+                // The row's key, not the payload's: payloads from before UUIDs carry only the number.
+                trip.Id = TraewellingStatusKey.Of(row).ToString();
+                trips.Add(trip);
+            }
+            return (trips, total, unreadable);
+        }
+
         /// <summary>
         /// The inbox is a queue, not an archive: once a status is imported or ignored its row
         /// is removed — imported/ignored state lives on RouteInstance.TrawellingStatusId and
@@ -342,10 +419,37 @@ namespace OV_DB.Services
         /// </summary>
         public async Task RemoveFromInboxAsync(int userId, TraewellingStatusKey key)
         {
-            await _dbContext.TrawellingInboxStatuses
+            // Loaded and removed rather than ExecuteDelete: it also works when a caller has the row
+            // tracked already, and on the test database.
+            var rows = await _dbContext.TrawellingInboxStatuses
                 .Where(s => s.UserId == userId)
                 .WhereStatus(key)
-                .ExecuteDeleteAsync();
+                .ToListAsync();
+            if (rows.Count > 0)
+            {
+                _dbContext.TrawellingInboxStatuses.RemoveRange(rows);
+                await _dbContext.SaveChangesAsync();
+            }
+        }
+
+        public async Task<(TrawellingConflictDto Conflict, TrawellingInboxStatus Row)?> GetStoredConflictAsync(int userId, TraewellingStatusKey key, CancellationToken cancellationToken = default)
+        {
+            if (key.IsEmpty)
+            {
+                return null;
+            }
+            var row = await _dbContext.TrawellingInboxStatuses.AsNoTracking()
+                .Where(s => s.UserId == userId
+                    && (s.State == TrawellingInboxState.ChangedAfterImport || s.State == TrawellingInboxState.DeletedUpstream))
+                .WhereStatus(key)
+                .FirstOrDefaultAsync(cancellationToken);
+            if (row == null)
+            {
+                return null;
+            }
+            // Only the user's id is read from it.
+            var conflict = await BuildConflictDtoAsync(new User { Id = userId }, row);
+            return conflict == null ? null : (conflict, row);
         }
 
         public async Task<List<TrawellingConflictDto>> GetConflictsAsync(User user)

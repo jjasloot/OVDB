@@ -1,4 +1,6 @@
 dev-db/*.sql
+# A script, not a dump: it clears production's Träwelling connection from a restored copy.
+!dev-db/forget-production-traewelling.sql
 dev-db/logos/
 OVDB/.vs/
 OVDB/bin/

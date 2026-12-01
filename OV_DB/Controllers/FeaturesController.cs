@@ -18,12 +18,14 @@ public class FeaturesController(IFeatureService featureService) : ControllerBase
     {
         return Ok(new FeaturesDTO
         {
-            Achievements = featureService.IsVisible(featureService.Achievements, User.IsAdmin())
+            Achievements = featureService.IsVisible(featureService.Achievements, User.IsAdmin()),
+            Mcp = featureService.Mcp
         });
     }
 
     public class FeaturesDTO
     {
         public bool Achievements { get; set; }
+        public bool Mcp { get; set; }
     }
 }

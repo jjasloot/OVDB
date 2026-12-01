@@ -71,6 +71,110 @@ namespace OVDB_database.Migrations
                     b.ToTable("Maps");
                 });
 
+            modelBuilder.Entity("OVDB_database.Models.McpChange", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("char(36)");
+
+                    b.Property<DateTime?>("AppliedAt")
+                        .HasColumnType("datetime(6)");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("datetime(6)");
+
+                    b.Property<DateTime>("ExpiresAt")
+                        .HasColumnType("datetime(6)");
+
+                    b.Property<string>("Kind")
+                        .IsRequired()
+                        .HasMaxLength(40)
+                        .HasColumnType("varchar(40)");
+
+                    b.Property<string>("Preview")
+                        .IsRequired()
+                        .HasColumnType("longtext");
+
+                    b.Property<string>("Request")
+                        .IsRequired()
+                        .HasColumnType("longtext");
+
+                    b.Property<string>("Result")
+                        .HasColumnType("longtext");
+
+                    b.Property<int>("Status")
+                        .IsConcurrencyToken()
+                        .HasColumnType("int");
+
+                    b.Property<int?>("TokenId")
+                        .HasColumnType("int");
+
+                    b.Property<DateTime?>("UndoneAt")
+                        .HasColumnType("datetime(6)");
+
+                    b.Property<int>("UserId")
+                        .HasColumnType("int");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("TokenId");
+
+                    b.HasIndex("UserId", "CreatedAt");
+
+                    b.ToTable("McpChanges");
+                });
+
+            modelBuilder.Entity("OVDB_database.Models.McpToken", b =>
+                {
+                    b.Property<int>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("int");
+
+                    MySqlPropertyBuilderExtensions.UseMySqlIdentityColumn(b.Property<int>("Id"));
+
+                    b.Property<bool>("CanWrite")
+                        .HasColumnType("tinyint(1)");
+
+                    b.Property<bool>("ConfirmInClient")
+                        .HasColumnType("tinyint(1)");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("datetime(6)");
+
+                    b.Property<DateTime?>("LastUsedAt")
+                        .HasColumnType("datetime(6)");
+
+                    b.Property<string>("Name")
+                        .IsRequired()
+                        .HasMaxLength(100)
+                        .HasColumnType("varchar(100)");
+
+                    b.Property<string>("Prefix")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("varchar(32)");
+
+                    b.Property<DateTime?>("RevokedAt")
+                        .HasColumnType("datetime(6)");
+
+                    b.Property<string>("TokenHash")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("varchar(64)");
+
+                    b.Property<int>("UserId")
+                        .HasColumnType("int");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("TokenHash")
+                        .IsUnique();
+
+                    b.HasIndex("UserId");
+
+                    b.ToTable("McpTokens");
+                });
+
             modelBuilder.Entity("OVDB_database.Models.Operator", b =>
                 {
                     b.Property<int>("Id")
@@ -415,6 +519,24 @@ namespace OVDB_database.Migrations
                         .IsUnique();
 
                     b.ToTable("RoutesMaps");
+                });
+
+            modelBuilder.Entity("OVDB_database.Models.RouteRegionShare", b =>
+                {
+                    b.Property<int>("RouteId")
+                        .HasColumnType("int");
+
+                    b.Property<int>("RegionId")
+                        .HasColumnType("int");
+
+                    b.Property<double>("Fraction")
+                        .HasColumnType("double");
+
+                    b.HasKey("RouteId", "RegionId");
+
+                    b.HasIndex("RegionId");
+
+                    b.ToTable("RouteRegionShares");
                 });
 
             modelBuilder.Entity("OVDB_database.Models.RouteType", b =>
@@ -952,6 +1074,35 @@ namespace OVDB_database.Migrations
                     b.Navigation("User");
                 });
 
+            modelBuilder.Entity("OVDB_database.Models.McpChange", b =>
+                {
+                    b.HasOne("OVDB_database.Models.McpToken", "Token")
+                        .WithMany()
+                        .HasForeignKey("TokenId")
+                        .OnDelete(DeleteBehavior.SetNull);
+
+                    b.HasOne("OVDB_database.Models.User", "User")
+                        .WithMany()
+                        .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("Token");
+
+                    b.Navigation("User");
+                });
+
+            modelBuilder.Entity("OVDB_database.Models.McpToken", b =>
+                {
+                    b.HasOne("OVDB_database.Models.User", "User")
+                        .WithMany()
+                        .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("User");
+                });
+
             modelBuilder.Entity("OVDB_database.Models.RefreshToken", b =>
                 {
                     b.HasOne("OVDB_database.Models.User", "User")
@@ -1048,6 +1199,23 @@ namespace OVDB_database.Migrations
                         .IsRequired();
 
                     b.Navigation("Map");
+
+                    b.Navigation("Route");
+                });
+
+            modelBuilder.Entity("OVDB_database.Models.RouteRegionShare", b =>
+                {
+                    b.HasOne("OVDB_database.Models.Region", null)
+                        .WithMany()
+                        .HasForeignKey("RegionId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.HasOne("OVDB_database.Models.Route", "Route")
+                        .WithMany()
+                        .HasForeignKey("RouteId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
 
                     b.Navigation("Route");
                 });
