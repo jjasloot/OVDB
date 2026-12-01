@@ -37,7 +37,11 @@ public class OsmLineReader(IOsmLineService osm, IStationTripMatcher matcher)
         return OsmLineService.SectionStops(relation, fromStop.Value, toStop.Value);
     }
 
-    public async Task<OsmRelationData> RelationAsync(long relationId, string? date, int userId, CancellationToken cancellationToken)
+    /// <param name="counted">
+    /// False when applying a change the user already approved: the line was looked up for its
+    /// preview, and running into the lookup limit then would make the approval fail.
+    /// </param>
+    public async Task<OsmRelationData> RelationAsync(long relationId, string? date, int userId, CancellationToken cancellationToken, bool counted = true)
     {
         if (relationId <= 0)
         {
@@ -46,7 +50,7 @@ public class OsmLineReader(IOsmLineService osm, IStationTripMatcher matcher)
         var day = OsmDate(date);
         var lookup = await Guarded<OsmLookup<OsmRelationData>?>(async () =>
         {
-            var answer = await osm.GetRelationAsync(relationId, day, userId, cancellationToken);
+            var answer = await osm.GetRelationAsync(relationId, day, counted ? userId : null, cancellationToken);
             return answer.Status == OsmLookupStatus.Unreachable ? null : answer;
         });
         if (!lookup!.Value.IsFound)
@@ -152,7 +156,7 @@ public class OsmLineReader(IOsmLineService osm, IStationTripMatcher matcher)
         }
         catch (OsmLookupLimitException limit)
         {
-            throw new McpException(limit.Message + " Lookups already made are remembered for 15 minutes and cost nothing to repeat.");
+            throw new McpException(limit.Message + " Lookups already made are remembered for 35 minutes and cost nothing to repeat.");
         }
         return result ?? throw new McpException("OpenStreetMap could not be reached just now. Try again in a minute.");
     }

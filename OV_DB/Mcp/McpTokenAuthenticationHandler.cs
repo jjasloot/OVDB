@@ -3,6 +3,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Microsoft.Net.Http.Headers;
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Security.Claims;
 using System.Text.Encodings.Web;
@@ -39,6 +40,29 @@ public class McpTokenAuthenticationHandler(
 
     private const string BearerPrefix = "Bearer ";
 
+    // The tokens that have signed in, by hash, with their user: so the rate limiter, which runs
+    // before authentication, can give a known token its user's budget and leave a made-up one to
+    // its address's. Only grows with real tokens; cleared wholesale if that ever gets large.
+    private static readonly ConcurrentDictionary<string, int> SignedIn = new();
+    private const int MaxRemembered = 10_000;
+
+    /// <summary>
+    /// The rate-limit key for a request: the user of a token that has signed in before, or null —
+    /// a token not seen yet, made up or revoked shares its address's budget.
+    /// </summary>
+    public static string? RateLimitKey(string? authorizationHeader)
+    {
+        if (string.IsNullOrEmpty(authorizationHeader) || !authorizationHeader.StartsWith(BearerPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+        var presented = authorizationHeader[BearerPrefix.Length..].Trim();
+        return presented.StartsWith(McpTokenService.TokenPrefix, StringComparison.Ordinal)
+            && SignedIn.TryGetValue(McpTokenService.Hash(presented), out var userId)
+                ? "user:" + userId.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                : null;
+    }
+
     protected override async Task<AuthenticateResult> HandleAuthenticateAsync()
     {
         string header = Request.Headers.Authorization;
@@ -57,8 +81,14 @@ public class McpTokenAuthenticationHandler(
         var token = await tokenService.ValidateAsync(presented, Context.RequestAborted);
         if (token == null)
         {
+            SignedIn.TryRemove(McpTokenService.Hash(presented), out _);
             return AuthenticateResult.Fail("Unknown or revoked token.");
         }
+        if (SignedIn.Count >= MaxRemembered)
+        {
+            SignedIn.Clear();
+        }
+        SignedIn[McpTokenService.Hash(presented)] = token.UserId;
 
         var claims = new List<Claim>
         {

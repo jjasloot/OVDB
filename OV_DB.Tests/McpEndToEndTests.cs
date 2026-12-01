@@ -517,12 +517,15 @@ public class McpEndToEndTests
     }
 
     [Fact]
-    public async Task ALoopingClientIsSlowedDown_PerToken()
+    public async Task ALoopingClientIsSlowedDown_PerUser()
     {
         using var host = await StartAsync();
         var client = host.GetTestClient();
         var looping = await TokenAsync(host);
+        var secondOfMine = await TokenAsync(host);
         var other = await TokenAsync(host, McpTestData.Someone);
+        // A token's first request signs it in, on its address's budget.
+        Assert.Equal(HttpStatusCode.OK, (await client.SendAsync(Post(looping))).StatusCode);
 
         var statuses = new List<HttpStatusCode>();
         for (var i = 0; i < 125; i++)
@@ -532,7 +535,27 @@ public class McpEndToEndTests
 
         Assert.Equal(120, statuses.Count(s => s == HttpStatusCode.OK));
         Assert.Equal(5, statuses.Count(s => s == HttpStatusCode.TooManyRequests));
-        // Someone else's token has its own budget.
+        // Another token of the same user shares that budget once it has signed in ...
+        Assert.Equal(HttpStatusCode.OK, (await client.SendAsync(Post(secondOfMine))).StatusCode);
+        Assert.Equal(HttpStatusCode.TooManyRequests, (await client.SendAsync(Post(secondOfMine))).StatusCode);
+        // ... and someone else's has its own.
         Assert.Equal(HttpStatusCode.OK, (await client.SendAsync(Post(other))).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await client.SendAsync(Post(other))).StatusCode);
+    }
+
+    [Fact]
+    public async Task MadeUpTokensShareTheirAddresssBudget()
+    {
+        using var host = await StartAsync();
+        var client = host.GetTestClient();
+
+        var statuses = new List<HttpStatusCode>();
+        for (var i = 0; i < 125; i++)
+        {
+            statuses.Add((await client.SendAsync(Post("ovdb_pat_madeup" + i))).StatusCode);
+        }
+
+        Assert.Equal(120, statuses.Count(s => s == HttpStatusCode.Unauthorized));
+        Assert.Equal(5, statuses.Count(s => s == HttpStatusCode.TooManyRequests));
     }
 }

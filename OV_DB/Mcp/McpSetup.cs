@@ -90,15 +90,14 @@ public static class McpSetup
                 .AddAuthenticationSchemes(McpTokenAuthenticationHandler.SchemeName)
                 .RequireClaim(McpTokenAuthenticationHandler.ScopeClaim, McpTokenAuthenticationHandler.WriteScope));
 
-        // Not against abuse (a token is personal) but against a looping agent. Per token, keyed on
-        // the header itself because the rate limiter runs before authentication; a request without
-        // one of our tokens is about to get a 401 and shares its address's budget.
+        // Against a looping agent, and against guessing tokens. Per user for a token that has signed
+        // in (however many tokens they have); everything else — no token, a made-up one, a token's
+        // very first request — shares its address's budget. The limiter runs before authentication,
+        // so it goes by the tokens the handler has seen sign in.
         services.Configure<RateLimiterOptions>(options => options.AddPolicy(RateLimitPolicy, httpContext =>
         {
-            string header = httpContext.Request.Headers.Authorization;
-            var key = header != null && header.Contains(McpTokenService.TokenPrefix, StringComparison.Ordinal)
-                ? "token:" + McpTokenService.Hash(header)
-                : "ip:" + (httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown");
+            var key = McpTokenAuthenticationHandler.RateLimitKey(httpContext.Request.Headers.Authorization)
+                ?? "ip:" + (httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown");
             return RateLimitPartition.GetSlidingWindowLimiter(key, _ => new SlidingWindowRateLimiterOptions
             {
                 PermitLimit = 120,

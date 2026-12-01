@@ -78,12 +78,14 @@ services and the user's own data; it adds no new data source.
 The worry is not abuse (a token is personal) but a looping agent: the same query fifty times, or
 an Overpass call per stop. Three guards, each where the cost is — no per-tool-group machinery:
 
-- **HTTP, per token** — a new `"mcp"` policy next to the existing `"auth"` one: 120
+- **HTTP, per user** — a new `"mcp"` policy next to the existing `"auth"` one: 120
   requests/minute, sliding window, no queue. The rate limiter runs before authentication, so
-  the partition key is a hash of the `Authorization` header itself (one budget per token); a
-  request without one of our tokens shares its address's budget on its way to a 401.
+  it keys on the tokens the authentication handler has seen sign in: such a token gets its
+  user's budget, shared by all their tokens. Everything else — no token, a made-up or revoked
+  one, a token's very first request — shares its address's budget, so guessing tokens cannot
+  open a fresh budget per guess.
 - **OSM, per user, inside `OsmLineService`** — 6 uncached Overpass-backed lookups a minute; cache
-  hits (15 minutes) are free, and a lookup that found OpenStreetMap unreachable still counts.
+  hits (35 minutes) are free, and a lookup that found OpenStreetMap unreachable still counts.
   Because the limit lives in the service, the refusal comes back as a normal **tool error**
   ("OSM lookups are limited to 6 per minute; try again in 40 s"), which a model reads and
   respects — a transport-level 429 tends to make it retry blindly. Only callers that pass a
@@ -177,7 +179,7 @@ whole transaction rolls back.
 
 - `prepare_*` validates exactly as the save would, builds the preview and the warnings, stores a
   `Prepared` row and returns `{ change_id, summary, diff, warnings, expires_at }`. Nothing else
-  is written. A prepared change expires after 15 minutes.
+  is written. A prepared change expires after 30 minutes.
 - `apply_change(change_id)` re-validates (the data may have moved on), commits through the
   service in one transaction, records `Result`, and returns links to what changed. Applying an
   expired, applied or foreign change fails with a reason. (The app's database connection
@@ -470,7 +472,7 @@ type and the maps are set in the same change, so the route never sits half-confi
   show nothing of the user's underneath.
 - Refuses when OpenStreetMap has no track for the section. No straight lines between stops.
 - The stored request holds the relation and the stops, not the track; `apply_change` reads the
-  line again (still cached within a change's 15 minutes).
+  line again (cached for 35 minutes, longer than a change lives, and not counted against the lookup limit).
 - Undo deletes the trip (if any, with the checks of *add trip*) and then the route. It refuses
   when the route has another trip by now, or was edited since.
 

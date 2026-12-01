@@ -134,6 +134,7 @@ namespace OV_DB.Services
         /// </summary>
         public const int LookupsPerMinute = 6;
         private static readonly TimeSpan LimitWindow = TimeSpan.FromMinutes(1);
+        public static readonly TimeSpan CacheFor = TimeSpan.FromMinutes(35);
 
         /// <summary>
         /// How far a line's stop or platform may be from a station to count as calling there. A
@@ -367,7 +368,8 @@ namespace OV_DB.Services
         // ---- cache and limit -------------------------------------------------------------------------
 
         /// <summary>
-        /// Fifteen minutes, sliding. A null answer means OpenStreetMap could not be reached and is
+        /// Thirty-five minutes, sliding: longer than a prepared MCP change lives (thirty), so applying an
+        /// imported route reads the same line its preview showed. A null answer means OpenStreetMap could not be reached and is
         /// not kept: the Overpass service already tried every mirror, the next call may fare better.
         /// </summary>
         private async Task<T> CachedAsync<T>(string key, int? limitedUserId, Func<ICacheEntry, Task<T>> create) where T : class
@@ -382,7 +384,7 @@ namespace OV_DB.Services
             }
             var value = await cache.GetOrCreateAsync(key, async entry =>
             {
-                entry.SetSlidingExpiration(TimeSpan.FromMinutes(15));
+                entry.SetSlidingExpiration(CacheFor);
                 entry.SetSize(1);
                 return await create(entry);
             });

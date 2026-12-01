@@ -291,6 +291,23 @@ public class OsmLineServiceTests
     }
 
     [Fact]
+    public async Task ApplyingAnApprovedImportIsNotHeldBackByTheLimit()
+    {
+        var service = Service(Overpass());
+        var reader = new OsmLineReader(service, Mock.Of<IStationTripMatcher>());
+        for (var i = 0; i < OsmLineService.LookupsPerMinute; i++)
+        {
+            await service.SearchLinesAsync(new OsmLineSearch { Reference = "line " + i }, Me);
+        }
+
+        var asked = await Assert.ThrowsAsync<McpException>(() => reader.RelationAsync(Relation, null, Me, CancellationToken.None));
+        var applied = await reader.RelationAsync(Relation, null, Me, CancellationToken.None, counted: false);
+
+        Assert.Contains("limited to 6 per minute", asked.Message);
+        Assert.NotEmpty(applied.Stops);
+    }
+
+    [Fact]
     public async Task WhatIsRememberedCostsNothing_AndTheBudgetComesBack()
     {
         var clock = new ManualClock();

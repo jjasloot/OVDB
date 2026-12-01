@@ -449,9 +449,10 @@ public class ImportRouteChange(
     public async Task<(string ResultJson, AppliedChange Output)> ApplyAsync(int userId, string requestJson, IReadOnlyCollection<int> markStations, CancellationToken cancellationToken)
     {
         var request = AddTripChange.Read<ImportRouteRequest>(requestJson);
-        // Read again rather than stored: a track is large, and within the minutes a change lives
-        // the lookup is still remembered.
-        var relation = await osmLines.RelationAsync(request.OsmRelationId, request.OsmDate, userId, cancellationToken);
+        // Read again rather than stored: a track is large, and the lookup is remembered for longer
+        // than a change lives, so this is the preview's own copy. Not counted against the lookup
+        // limit: the user has already said yes to it.
+        var relation = await osmLines.RelationAsync(request.OsmRelationId, request.OsmDate, userId, cancellationToken, counted: false);
         var sectionStops = OsmLineReader.Section(relation, request.FromStop, request.ToStop);
         var line = osmLines.ReadSection(relation, request.FromStop, request.ToStop);
         UseStationNames(line, relation, await osmLines.MatchAsync(sectionStops, cancellationToken, relation));
