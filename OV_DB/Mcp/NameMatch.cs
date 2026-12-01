@@ -49,7 +49,7 @@ public static class NameMatch
     // The short and long forms a station's name is written in: "Köln Hbf" is "Köln Hauptbahnhof".
     private static readonly (string Short, string Long)[] StationWords =
     [
-        ("hbf", "hauptbahnhof"), ("hbf.", "hauptbahnhof"), ("bf", "bahnhof"), ("bf.", "bahnhof"), ("cs", "centraal"), ("c.s.", "centraal")
+        ("hbf", "hauptbahnhof"), ("hbf.", "hauptbahnhof"), ("hb", "hauptbahnhof"), ("bf", "bahnhof"), ("bf.", "bahnhof"), ("cs", "centraal"), ("c.s.", "centraal")
     ];
 
     /// <summary>
@@ -81,18 +81,33 @@ public static class NameMatch
 
     /// <summary>
     /// A name with its punctuation folded away: a hyphen is a space and a comma nothing, so
-    /// "Lyon-Perrache" is "Lyon Perrache" and "Amsterdam, Zuid" is "Amsterdam Zuid". Applied the same
+    /// "Lyon-Perrache" is "Lyon Perrache" and "Amsterdam, Zuid" is "Amsterdam Zuid"; and ø, æ, å
+    /// and ß written out, so "København" is "Kobenhavn" and "Straße" "Strasse". Applied the same
     /// way to the column (as SQL REPLACE) and to the query, so the two always agree.
     /// </summary>
-    public static string Fold(string value) =>
-        value.Replace(",", "").Replace("-", " ").Replace("  ", " ").Replace("  ", " ");
+    public static string Fold(string value)
+    {
+        foreach (var (from, to) in Folds)
+        {
+            value = value.Replace(from, to);
+        }
+        return value;
+    }
+
+    // The letters the database's collation does not fold for us ("Kobenhavn", "Strasse"), then the
+    // punctuation. The doubled space twice: three spaces fold to one.
+    private static readonly (string From, string To)[] Folds =
+    [
+        ("ø", "o"), ("Ø", "O"), ("æ", "ae"), ("Æ", "Ae"), ("å", "a"), ("Å", "A"), ("ß", "ss"),
+        (",", ""), ("-", " "), ("  ", " "), ("  ", " ")
+    ];
 
     private static readonly System.Reflection.MethodInfo Replace =
         typeof(string).GetMethod(nameof(string.Replace), [typeof(string), typeof(string)])!;
 
     private static Expression Folded(Expression value)
     {
-        foreach (var (from, to) in new[] { (",", ""), ("-", " "), ("  ", " "), ("  ", " ") })
+        foreach (var (from, to) in Folds)
         {
             value = Expression.Call(value, Replace, Expression.Constant(from), Expression.Constant(to));
         }

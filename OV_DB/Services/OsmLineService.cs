@@ -179,8 +179,12 @@ namespace OV_DB.Services
                     return null;
                 }
                 var found = JsonConvert.DeserializeObject<OsmLinesList>(text)?.Elements ?? [];
+                // The member nodes come after the relations, with their tags: the names of the stops.
+                var names = found.Where(e => e.Type == "node" && e.Tags != null && e.Tags.ContainsKey("name"))
+                    .GroupBy(e => e.Id)
+                    .ToDictionary(g => g.Key, g => g.First().Tags["name"]);
                 var lines = found
-                    .Where(l => l.Tags != null)
+                    .Where(l => l.Type is null or "relation" && l.Tags != null)
                     .Select(l => new OsmLineSummary(
                         l.Id,
                         l.Tags.GetValueOrDefault("name"),
@@ -195,7 +199,7 @@ namespace OV_DB.Services
                         l.Center?.Lat,
                         l.Center?.Lon,
                         l.Tags.GetValueOrDefault("service"),
-                        StopCount(l.Members)))
+                        StopCount(l.Members, names)))
                     .ToList();
                 entry.SetSize(Math.Max(1, lines.Count));
                 return lines;
@@ -430,6 +434,8 @@ namespace OV_DB.Services
                 // and a tram as light_rail or the other way round: a rider calls them by one name.
                 OSMRouteType.bus => "[\"route\"~\"^(bus|trolleybus)$\"]",
                 OSMRouteType.tram => "[\"route\"~\"^(tram|light_rail)$\"]",
+                // Berlin's and Copenhagen's S-Bahn are mapped as light_rail: a train search misses them otherwise.
+                OSMRouteType.train => "[\"route\"~\"^(train|light_rail)$\"]",
                 var type => $"[\"route\"=\"{type}\"]"
             });
             if (!string.IsNullOrWhiteSpace(search.Reference))
@@ -471,24 +477,32 @@ namespace OV_DB.Services
             {
                 query.Append($"relation{filters};");
             }
-            // The body too: the member list (ids, no geometry) says how many stops a line has.
-            query.Append("out body center;");
+            // The body too: the member list (ids, no geometry) says how many stops a line has, and
+            // the member nodes' tags their names (a station's stop positions share one).
+            query.Append("out body center;node(r);out tags;");
             return query.ToString();
         }
 
         /// <summary>
         /// How many stops a relation lists: its stop positions or its platforms, whichever it has more
         /// of. A stop usually has one of each, but many bus lines map a platform at every stop and a
-        /// stop position at only a few. Null without members.
+        /// stop position at only a few. Members with the same name count once: older relations list a
+        /// stop position per track at the big stations ("Lyon Part-Dieu" six times). Null without members.
         /// </summary>
-        public static int? StopCount(IReadOnlyCollection<Member> members)
+        public static int? StopCount(IReadOnlyCollection<Member> members, IReadOnlyDictionary<long, string> names = null)
         {
             if (members == null || members.Count == 0)
             {
                 return null;
             }
-            static bool Is(Member m, string role) => m.Role != null && m.Role.StartsWith(role, StringComparison.OrdinalIgnoreCase);
-            return Math.Max(members.Count(m => Is(m, "stop")), members.Count(m => Is(m, "platform")));
+            int Count(string role) => members
+                .Where(m => m.Role != null && m.Role.StartsWith(role, StringComparison.OrdinalIgnoreCase))
+                .Select(m => m.Type == TypeEnum.Node && names != null && names.TryGetValue(m.Ref, out var name)
+                    ? "name:" + name.Trim().ToLowerInvariant()
+                    : "id:" + m.Type + m.Ref)
+                .Distinct()
+                .Count();
+            return Math.Max(Count("stop"), Count("platform"));
         }
 
         private static string QlString(string value) => value.Replace("\\", "\\\\").Replace("\"", "\\\"");

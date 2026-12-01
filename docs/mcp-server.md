@@ -664,6 +664,23 @@ city line; a route with no ends gave "the route's ends are  – ."; and the gaps
 a missing property by year (bus vehicle types were simply not recorded before 2020) and says
 which types "buses" covered.
 
+**Tested a ninth time 2026-12-02** (a regression sweep over the lines of earlier runs, 2022 rail
+abroad against at home, København by train, Praha by tram, the inbox since 29 November, "only
+buses abroad"). Round eight's changes held on every earlier case. Found and fixed since: a train
+search missed S-Bahns mapped as light_rail (Berlin, Copenhagen; `route_type` 'train' now also finds
+light_rail, and the prompt counts only such a line's stops that are OVDB stations); `stops` still
+counted a station's stop positions per track (TER 11: 43 for 16; members with the same name now
+count once, so the search also reads the member nodes' names); a dense city line's picture left
+the stations where the user got on or off unlabelled (up to six are now always named); a circle
+closed on its first node lost its last stop, and a stop mapped once per direction was listed twice
+in a row; `resolve` did not fold ø, æ, å and ß ("Kobenhavn", "Strasse"), did not know "HB" for
+Hauptbahnhof, and ranked a match inside a word ("Abercynon") above a later whole word
+("Paris-Bercy"); `traewelling_inbox` without `kind` gave only the SDK's error (it now defaults to
+'unimported'). Prompt texts: hours are compared only when most trips have times; night lines are
+left out unless asked; the gaps prompt says how to filter by a place ("abroad"). The renumbered-line
+check was dropped: no tool gives a stop's position, so it could not be followed; the prompt now only
+says a missing number may have been renumbered.
+
 **Tested an eighth time 2026-12-01** (twice: 2024 time per operator, Lyon and Hannover by train,
 Arnhem by bus, 18–28 November in the inbox, "just the trams since 2020"; and Gent, Bern and
 Rotterdam by a second run). The inbox range, OVDB names in stop lists and on a train import,

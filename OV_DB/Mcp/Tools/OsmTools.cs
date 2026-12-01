@@ -46,7 +46,7 @@ public class OsmTools(OVDBDatabaseContext dbContext, IOsmLineService osm, OsmLin
         [Description("Part of the network's name, any case: \"VRR\", \"U-OV\".")] string? network = null,
         [Description("Part of the operator's name, any case: \"Arriva\". Only together with ref, network or station_id.")] string? @operator = null,
         [Description("An OVDB station id (from resolve, kind 'station'): only lines with a stop within 500 m of it.")] int? station_id = null,
-        [Description("train, light_rail, subway, tram, bus, trolleybus, minibus, share_taxi, ferry or funicular. 'bus' also finds trolleybuses and 'tram' also light_rail, as mappers tag them either way; each line's route_type says which.")] string? route_type = null,
+        [Description("train, light_rail, subway, tram, bus, trolleybus, minibus, share_taxi, ferry or funicular. 'bus' also finds trolleybuses, 'tram' light_rail and 'train' light_rail too (Berlin's and Copenhagen's S-Bahn are mapped so), as mappers tag them either way; each line's route_type says which.")] string? route_type = null,
         [Description("The lines as OpenStreetMap had them on this day, YYYY-MM-DD — for a line that has since changed or closed. Slower.")] string? date = null,
         [Description("Most lines to return. Default 25, at most 100.")] int? limit = null,
         CancellationToken cancellationToken = default)

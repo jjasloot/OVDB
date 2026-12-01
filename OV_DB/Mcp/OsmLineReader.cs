@@ -82,8 +82,8 @@ public class OsmLineReader(IOsmLineService osm, IStationTripMatcher matcher)
     /// The stops with their stations, each stop listed once. Some relations list a stop again: the
     /// same node twice, or after their stops all the platforms of the big stations ("Lyon Part-Dieu"
     /// a dozen times, matched once and the rest left without a station). Left out: a node already
-    /// listed; a stop without a station named like a stop that has one; a station already listed,
-    /// unless a circle line ends where it began.
+    /// listed; a stop without a station named like a stop that has one, or like the stop just before
+    /// it; a station already listed. A circle line keeps its last stop where it began.
     /// </summary>
     public async Task<(IReadOnlyList<OsmStop> Stops, IReadOnlyList<StationCandidate?> Stations)> MatchDistinctAsync(
         IReadOnlyList<OsmStop> stops, CancellationToken cancellationToken, OsmRelationData? relation = null) =>
@@ -111,20 +111,23 @@ public class OsmLineReader(IOsmLineService osm, IStationTripMatcher matcher)
         var keptStations = new List<StationCandidate?>();
         for (var i = 0; i < stops.Count; i++)
         {
-            if (!nodes.Add(stops[i].Id))
+            var last = i == stops.Count - 1;
+            if (!nodes.Add(stops[i].Id) && !(last && stops[i].Id == stops[0].Id))
             {
                 continue;
             }
             if (stations[i] is { } station)
             {
-                var circleEnd = i == stops.Count - 1 && station.StationId == firstStation;
+                var circleEnd = last && station.StationId == firstStation;
                 if (!listed.Add(station.StationId) && !circleEnd)
                 {
                     continue;
                 }
             }
-            else if (stationNames.Contains(Key(stops[i].Name)) || stationNames.Contains(Key(StopName(stops[i]))))
+            else if (stationNames.Contains(Key(stops[i].Name)) || stationNames.Contains(Key(StopName(stops[i])))
+                || keptStops.Count > 0 && keptStations[^1] == null && Key(StopName(keptStops[^1])) == Key(StopName(stops[i])))
             {
+                // Named like a station, or like the stop just before it (its platform for the other direction).
                 continue;
             }
             keptStops.Add(stops[i]);

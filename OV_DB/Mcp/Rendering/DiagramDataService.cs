@@ -508,6 +508,9 @@ public class DiagramDataService(OVDBDatabaseContext dbContext, TripQueryService 
 
         var stations = new List<DiagramStation>();
         var drawn = new HashSet<int>();
+        // Where the user got on or off is what they know the line by: on a dense city line it is
+        // named even in a crowded centre, as long as there are only a few such stations.
+        var gotOnOffHere = stationIds.Count(id => visits.TryGetValue(id, out var v) && v.FirstEntryExitDate.HasValue);
         for (var i = 0; i < section.Count; i++)
         {
             var stop = section[i];
@@ -536,7 +539,8 @@ public class DiagramDataService(OVDBDatabaseContext dbContext, TripQueryService 
                 DiagramStationStyle.GotOnOff => 2000,
                 _ => 3000
             };
-            stations.Add(new DiagramStation(station.StationName, stop.Lat, stop.Lon, style, end ? 0 : rank + i, MustLabel: end || section.Count <= NameEveryStopUpTo));
+            var known = style == DiagramStationStyle.GotOnOff && gotOnOffHere <= MustNameGotOnOffUpTo;
+            stations.Add(new DiagramStation(station.StationName, stop.Lat, stop.Lon, style, end ? 0 : rank + i, MustLabel: end || known || section.Count <= NameEveryStopUpTo));
         }
 
         var notes = new List<string>();
@@ -716,6 +720,9 @@ public class DiagramDataService(OVDBDatabaseContext dbContext, TripQueryService 
 
     /// <summary>Up to this many stops, a line's diagram names every one.</summary>
     private const int NameEveryStopUpTo = 30;
+
+    /// <summary>Up to how many stations where the user got on or off a line picture always names.</summary>
+    private const int MustNameGotOnOffUpTo = 6;
     /// <summary>How close a route must pass a stop that is no OVDB station to be drawn under the line.</summary>
     private const double StopRouteMetres = 100.0;
 

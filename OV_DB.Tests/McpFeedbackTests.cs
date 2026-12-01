@@ -290,6 +290,28 @@ public class McpQueryFeedbackTests
     }
 
     [Fact]
+    public async Task LettersTheCollationKeepsAreWrittenOut_AndALaterWholeWordBeatsOneInsideAWord()
+    {
+        var context = await SeedAsync();
+        context.Stations.AddRange(
+            new OVDB_database.Models.Station { Id = 121, OsmId = 9121, Name = "Københavns Hovedbanegård", Lattitude = 55.672, Longitude = 12.564 },
+            new OVDB_database.Models.Station { Id = 122, OsmId = 9122, Name = "Berlin Greifswalder Straße", Lattitude = 52.540, Longitude = 13.438 },
+            new OVDB_database.Models.Station { Id = 123, OsmId = 9123, Name = "Abercynon", Lattitude = 51.645, Longitude = -3.327 },
+            new OVDB_database.Models.Station { Id = 124, OsmId = 9124, Name = "Paris-Bercy", Lattitude = 48.839, Longitude = 2.382 });
+        await context.SaveChangesAsync();
+        var tools = await OverviewToolsAsync(context);
+
+        var copenhagen = await tools.Resolve(As(Me), "station", "Kobenhavn");
+        var strasse = await tools.Resolve(As(Me), "station", "Greifswalder Strasse");
+        var bercy = await tools.Resolve(As(Me), "station", "Bercy");
+
+        Assert.Equal(121, Assert.Single(copenhagen.Matches).Id);
+        Assert.Equal(122, Assert.Single(strasse.Matches).Id);
+        Assert.Equal([124, 123], bercy.Matches.Select(m => m.Id!.Value));
+        Assert.Contains("zürich hauptbahnhof", NameMatch.StationSpellings("Zürich HB"));
+    }
+
+    [Fact]
     public async Task StationsNearAPlaceCanBeKeptWithinARadius()
     {
         var tools = await OverviewToolsAsync(await SeedAsync());

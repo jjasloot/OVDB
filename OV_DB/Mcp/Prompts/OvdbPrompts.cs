@@ -49,9 +49,9 @@ public class OvdbPrompts(TimeProvider timeProvider)
 
             How to go about it:
             {compare}
-               Compare trips and km. Compare hours only when trips_without_duration is about the same share of the
-               trips in both (within five percentage points); otherwise leave hours out of the comparison and give the
-               two shares.
+               Compare trips and km. Compare hours only when most trips have times and trips_without_duration is
+               about the same share of the trips in both (within five percentage points); otherwise leave hours out of
+               the comparison and give the two shares.
             2. query_trips for {which} grouped by 'month' (limit 12), by 'route_type', by 'country' (limit 50) and by
                'operator' (limit 10). If a result says it is truncated, say so rather than leaving groups out silently.
                With overlapping groups (countries, operators), quote 'total' for the overall figure, never a sum. Km and
@@ -125,7 +125,9 @@ public class OvdbPrompts(TimeProvider timeProvider)
                 How to go about it:
                 {findStation}
                 2. osm_find_lines with that station_id, route_type 'train' and limit 100. A line comes once per direction
-                   and variant: keep one relation per line (ref).
+                   and variant: keep one relation per line (ref). This also finds light_rail lines: Berlin's and
+                   Copenhagen's S-Bahn are mapped so, but so is a city's light rail. Count only the stops of such a line
+                   that osm_line_stops matches to an OVDB station.
                 3. First, for free: resolve with kind 'station', the station's lat and lng as near_lat and near_lng,
                    radius_km 30 and limit 100 — the stations around it with my record. If none of them is 'no' (leave out those noted as a
                    special station: museum, island and event halts), no line here has a new station: say so at once, skip
@@ -161,7 +163,9 @@ public class OvdbPrompts(TimeProvider timeProvider)
             Which {kind} lines around {where} have I not ridden yet, and where do they go?
 
             OVDB keeps visits only at railway stations: a {kind} stop has no visit record, so never count its stops as
-            "new stations" — say "stops" and do not claim I have or have not been at one.
+            "new stations" — say "stops" and do not claim I have or have not been at one. A light_rail line whose stops
+            osm_line_stops matches to OVDB stations (an S-Bahn) is a railway: say so, and point me to this prompt with
+            mode 'train' for it.
 
             How to go about it:
             {findStation}
@@ -172,7 +176,8 @@ public class OvdbPrompts(TimeProvider timeProvider)
                is far more than Enschede): from it add only lines that start, end or are named in the town — by their
                from, to and name, not their number: the same number can be another town's line in that network
                (Nijmegen's 1 to 3 in Arnhem-Nijmegen). If the result says it was cut short, say so. A line comes once per
-               direction and variant: keep one relation per line (ref).
+               direction and variant: keep one relation per line (ref). Leave out night lines (a separate number range, or
+               'night' in the name) unless I ask for them, and say you did.
             3. Which of these lines I have ridden, by place: query_trips with filter near (the station's lat and lng,
                radius_m 5000) and group_by 'route_type+line_number' — my type for these may have its own name ('Rail' for
                trams, say) and hold metros and the like too: say so. With route_types set to those types, grouped by
@@ -180,11 +185,8 @@ public class OvdbPrompts(TimeProvider timeProvider)
                in other towns, and a line I rode under an earlier operator still counts as ridden. A key like '2/12'
                counts for both lines, but only for the stretch they share: say so. 'M52' is line 52, and a route with no
                line number may carry it in its name ('6 Enschede CS - Boekelo'). A line I have no trips on is new as a
-               whole. If I have no {kind} trips there at all, say so: then every line is new. Lines get renumbered
-               (Rotterdam's tram 23 runs as the 3 today): when a number I rode there is missing from OpenStreetMap's list,
-               a new number may be its successor. Before calling such a line new, query_trips with filter near one of
-               its middle stops (radius_m 300) and group_by 'route_type+line_number'; if my old line ran there, say the
-               line is likely the old one renumbered.
+               whole. If I have no {kind} trips there at all, say so: then every line is new. When a number I rode there
+               is missing from OpenStreetMap's list, say it may have been renumbered or dropped.
             4. For at most four lines I have not ridden, osm_line_stops: where each runs and its stops. With more new
                lines than that, pick the ones whose ends lie farthest apart, and name the others with their ends. Count a stop once
                even when it is listed twice (one per platform). Rank the lines by stops, and for each line below the
@@ -295,7 +297,10 @@ public class OvdbPrompts(TimeProvider timeProvider)
             too: say which types you counted and what is in them. If I ask about one
             operator, add operators [its id, from resolve kind 'operator'] to every call and skip the operator gaps; say
             that routes where its name is only typed ('NS International / DB') are not in. If I ask about a period
-            ("the last two years", "since the summer"), add from and to to every call and say which dates you took.
+            ("the last two years", "since the summer"), add from and to to every call and say which dates you took. If I
+            ask about a place ("abroad", "in Germany"), query_trips with group_by 'country' (limit 50) once: its rows
+            carry each country's id. Add regions [those ids] to every call; for "abroad" every country but my home one,
+            and say how many of those trips also run partly at home.
             Skip the counts by year only for a period of a year or less: over longer ones they show when I started
             recording something.
 

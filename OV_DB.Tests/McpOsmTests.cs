@@ -35,7 +35,7 @@ public class OsmLineServiceTests
         });
 
         Assert.Equal(
-            """[out:json][timeout:60];relation["route"="train"]["ref"="RE19"]["network"~"VRR",i]["operator"~"Abellio",i];out body center;""",
+            """[out:json][timeout:60];relation["route"~"^(train|light_rail)$"]["ref"="RE19"]["network"~"VRR",i]["operator"~"Abellio",i];out body center;node(r);out tags;""",
             query);
     }
 
@@ -63,13 +63,43 @@ public class OsmLineServiceTests
     [Fact]
     public void ALinesStopCountIsItsStopsOrItsPlatforms_WhicheverItHasMore()
     {
-        static Member M(string role) => new() { Type = TypeEnum.Node, Ref = 1, Role = role };
+        var next = 0L;
+        Member M(string role) => new() { Type = TypeEnum.Node, Ref = ++next, Role = role };
         // A bus line with a platform at every stop and a stop position at only a few.
-        var bus = Enumerable.Repeat(M("stop"), 6).Concat(Enumerable.Repeat(M("platform"), 42)).Concat([M("")]).ToList();
-        var train = Enumerable.Repeat(M("stop"), 11).Concat(Enumerable.Repeat(M("platform"), 11)).ToList();
+        var bus = Enumerable.Range(0, 6).Select(_ => M("stop")).Concat(Enumerable.Range(0, 42).Select(_ => M("platform"))).Concat([M("")]).ToList();
+        var train = Enumerable.Range(0, 11).Select(_ => M("stop")).Concat(Enumerable.Range(0, 11).Select(_ => M("platform"))).ToList();
 
         Assert.Equal(42, OsmLineService.StopCount(bus));
         Assert.Equal(11, OsmLineService.StopCount(train));
+    }
+
+    [Fact]
+    public void AStationsStopPositionsCountOnce()
+    {
+        // TER 11 lists a stop position per track at the big stations: 43 members, 16 stations.
+        var members = new List<Member>();
+        var names = new Dictionary<long, string>();
+        for (var i = 1; i <= 6; i++)
+        {
+            members.Add(new() { Type = TypeEnum.Node, Ref = i, Role = "stop" });
+            names[i] = "Lyon Part-Dieu";
+        }
+        members.Add(new() { Type = TypeEnum.Node, Ref = 7, Role = "stop" });
+        names[7] = "Lozanne";
+        members.Add(new() { Type = TypeEnum.Node, Ref = 8, Role = "stop" }); // no name: counts by itself
+        members.Add(new() { Type = TypeEnum.Way, Ref = 9, Role = "platform" });
+
+        Assert.Equal(3, OsmLineService.StopCount(members, names));
+        Assert.Equal(8, OsmLineService.StopCount(members));
+    }
+
+    [Fact]
+    public void ATrainSearchAlsoFindsLightRail_WhereSBahnsAreMappedSo()
+    {
+        var query = OsmLineService.BuildSearchQuery(new OsmLineSearch { Near = (52.549, 13.388), RouteType = OSMRouteType.train });
+
+        Assert.Contains("[\"route\"~\"^(train|light_rail)$\"]", query);
+        Assert.EndsWith("out body center;node(r);out tags;", query);
     }
 
     [Fact]
@@ -92,6 +122,21 @@ public class OsmLineServiceTests
         Assert.Equal([1L, 2, 3], OsmLineReader.Distinct(circle, circleStations).Stops.Select(s => s.Id));
         // Bus stops are no stations: a loop back to the first stop stays.
         Assert.Equal([1L, 2, 3], OsmLineReader.Distinct(bus, new StationCandidate?[3]).Stops.Select(s => s.Id));
+    }
+
+    [Fact]
+    public void ACircleClosedOnItsFirstNodeKeepsItsEnd_AndAStopsOtherPlatformIsLeftOut()
+    {
+        static OsmStop Stop(long id, string name) => new() { Id = id, Name = name, FriendlyName = name };
+        static StationCandidate Station(int id, string name) => new(id, name, VisitEvidence.Stopover, 10);
+        // Berlin's S41 ends on the very node it starts from.
+        var ring = new[] { Stop(1, "Gesundbrunnen"), Stop(2, "Schönhauser Allee"), Stop(1, "Gesundbrunnen") };
+        StationCandidate?[] ringStations = [Station(10, "Berlin Gesundbrunnen"), Station(20, "Schönhauser Allee"), Station(10, "Berlin Gesundbrunnen")];
+        // A tram stop mapped once per direction, one after the other.
+        var tram = new[] { Stop(1, "Karlovo náměstí"), Stop(2, "Palackého náměstí"), Stop(3, "Palackého náměstí"), Stop(4, "Výtoň") };
+
+        Assert.Equal([1L, 2, 1], OsmLineReader.Distinct(ring, ringStations).Stops.Select(s => s.Id));
+        Assert.Equal([1L, 2, 4], OsmLineReader.Distinct(tram, new StationCandidate?[4]).Stops.Select(s => s.Id));
     }
 
     [Fact]

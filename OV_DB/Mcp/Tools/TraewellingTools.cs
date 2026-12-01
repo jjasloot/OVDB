@@ -36,7 +36,7 @@ public class TraewellingTools(OVDBDatabaseContext dbContext, ITrawellingService 
         "one, or resolve a conflict, prepare_traewelling_action.")]
     public async Task<TraewellingInboxResult> TraewellingInbox(
         ClaimsPrincipal? user,
-        [Description("'unimported' or 'conflicts'.")] string kind,
+        [Description("'unimported' (default) or 'conflicts'.")] string? kind = null,
         [Description("Most items to return. Default 20, at most 100.")] int? limit = null,
         [Description("kind 'unimported' only: just the check-ins departing on this day (local date at the station), YYYY-MM-DD.")] string? date = null,
         [Description("kind 'unimported' only, instead of date: the first day of a range, YYYY-MM-DD (with to, or alone for 'since').")] string? from = null,
@@ -44,7 +44,8 @@ public class TraewellingTools(OVDBDatabaseContext dbContext, ITrawellingService 
         CancellationToken cancellationToken = default)
     {
         var userId = lookups.Begin(user);
-        var normalised = kind?.Trim().ToLowerInvariant();
+        // Left out, it is the inbox itself; the SDK's own error for a missing argument says nothing useful.
+        var normalised = string.IsNullOrWhiteSpace(kind) ? Unimported : kind.Trim().ToLowerInvariant();
         if (normalised is not (Unimported or Conflicts))
         {
             throw new McpException($"kind must be '{Unimported}' or '{Conflicts}'.");
