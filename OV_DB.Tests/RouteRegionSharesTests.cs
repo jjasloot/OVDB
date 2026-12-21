@@ -44,4 +44,22 @@ public class RouteRegionSharesTests
         Assert.Equal(1.0, Of(11, 3));
         Assert.Equal(5, shares.Count);
     }
+
+    [Fact]
+    public async Task ALineFromAnotherGeometryFactoryIsMeasuredToo()
+    {
+        // Imported files are read by a library that sets up its own; mixing the two throws.
+        var other = new NetTopologySuite.NtsGeometryServices(GeometryOverlay.NG).CreateGeometryFactory(4326);
+        var legacy = new NetTopologySuite.NtsGeometryServices(GeometryOverlay.Legacy).CreateGeometryFactory(4326);
+        using var context = NewContext();
+        context.Regions.Add(new Region { Id = 1, Name = "West", OriginalName = "West", Geometry = (MultiPolygon)other.CreateGeometry(new MultiPolygon([Square(4, 50, 6, 53)])) });
+        var across = new Route { RouteId = 10, Name = "Across", Share = Guid.NewGuid(), LineString = legacy.CreateLineString([new(5.0, 51.5), new(7.0, 51.5)]), Regions = [] };
+        context.Routes.Add(across);
+        await context.SaveChangesAsync();
+
+        await new RouteRegionsService(context, NullLogger<RouteRegionsService>.Instance).AssignRegionsToRouteAsync(across);
+        await context.SaveChangesAsync();
+
+        Assert.Equal(0.5, (await context.RouteRegionShares.SingleAsync()).Fraction, 3);
+    }
 }

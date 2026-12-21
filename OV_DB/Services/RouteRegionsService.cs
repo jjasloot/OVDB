@@ -133,7 +133,9 @@ public class RouteRegionsService(OVDBDatabaseContext dbContext, ILogger<RouteReg
             // Most routes lie wholly in a region: the cheap test first, the intersection only at a border.
             if (prepared.Contains(route.LineString))
                 return 1.0;
-            var inside = _geometry[regionId].Intersection(route.LineString).Length / route.LineString.Length;
+            // An imported line can come from a differently configured factory, which Intersection refuses.
+            var region = _geometry[regionId];
+            var inside = region.Intersection(region.Factory.CreateGeometry(route.LineString)).Length / route.LineString.Length;
             return Math.Clamp(inside, 0.0, 1.0);
         }
         catch (Exception ex)
