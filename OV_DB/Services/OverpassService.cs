@@ -22,7 +22,6 @@ namespace OV_DB.Services
         // Ordered by priority. Overridable via the "Overpass:Endpoints" config section.
         private static readonly List<OverpassEndpoint> DefaultEndpoints =
         [
-            new OverpassEndpoint { Url = "https://overpass.kumi.systems/api/interpreter", SupportsAttic = true },
             new OverpassEndpoint { Url = "https://overpass-api.de/api/interpreter", SupportsAttic = true },
             new OverpassEndpoint { Url = "https://overpass.openstreetmap.fr/api/interpreter", SupportsAttic = false },
             new OverpassEndpoint { Url = "https://overpass.private.coffee/api/interpreter", SupportsAttic = false },
@@ -32,17 +31,21 @@ namespace OV_DB.Services
         private readonly ILogger<OverpassService> _logger;
         private readonly List<OverpassEndpoint> _endpoints;
         private readonly TimeSpan _failureCooldown;
+        private readonly TimeSpan _maxDataAge;
+        private readonly TimeProvider _clock;
         private readonly ConcurrentDictionary<string, DateTimeOffset> _cooldownUntil = new();
         private readonly ConcurrentDictionary<string, Lazy<Task<string>>> _inFlight = new();
         private readonly SemaphoreSlim _throttle;
 
-        public OverpassService(IHttpClientFactory httpClientFactory, IConfiguration configuration, ILogger<OverpassService> logger)
+        public OverpassService(IHttpClientFactory httpClientFactory, IConfiguration configuration, ILogger<OverpassService> logger, TimeProvider clock)
         {
             _httpClientFactory = httpClientFactory;
             _logger = logger;
+            _clock = clock;
             var configured = configuration.GetSection("Overpass:Endpoints").Get<List<OverpassEndpoint>>();
             _endpoints = configured is { Count: > 0 } ? configured : DefaultEndpoints;
             _failureCooldown = TimeSpan.FromSeconds(configuration.GetValue("Overpass:FailureCooldownSeconds", 120));
+            _maxDataAge = TimeSpan.FromHours(configuration.GetValue("Overpass:MaxDataAgeHours", 72));
             // Public Overpass instances typically allow ~2 request slots per IP.
             _throttle = new SemaphoreSlim(configuration.GetValue("Overpass:MaxConcurrentRequests", 2));
         }
@@ -78,7 +81,8 @@ namespace OV_DB.Services
 
         private async Task<string> ExecuteWithFailoverAsync(string query)
         {
-            var eligible = RequiresAttic(query)
+            var requiresAttic = RequiresAttic(query);
+            var eligible = requiresAttic
                 ? _endpoints.Where(e => e.SupportsAttic).ToList()
                 : _endpoints;
             if (eligible.Count == 0)
@@ -93,6 +97,11 @@ namespace OV_DB.Services
             if (candidates.Count == 0)
                 candidates = eligible;
 
+            // The most recent answer from a server that lags behind: better than nothing, but only
+            // once every other server has failed.
+            string staleBody = null;
+            DateTimeOffset? staleTimestamp = null;
+
             var httpClient = _httpClientFactory.CreateClient("OSM");
             foreach (var endpoint in candidates)
             {
@@ -100,11 +109,31 @@ namespace OV_DB.Services
                 try
                 {
                     using var content = new StringContent(query);
-                    var response = await httpClient.PostAsync(endpoint.Url, content);
+                    using var response = await httpClient.PostAsync(endpoint.Url, content);
                     if (response.IsSuccessStatusCode)
                     {
-                        _cooldownUntil.TryRemove(endpoint.Url, out _);
                         var body = await response.Content.ReadAsStringAsync();
+                        if (OverpassResponse.FindError(body) is { } error)
+                        {
+                            StartCooldown(endpoint.Url);
+                            _logger.LogWarning("Overpass endpoint {Url} answered 200 without a complete result ({Error}), trying next endpoint", endpoint.Url, error);
+                            continue;
+                        }
+                        // A historic query is about a past moment, so its answer says nothing
+                        // about how far the server is behind.
+                        var timestamp = requiresAttic ? null : OverpassResponse.FindDataTimestamp(body);
+                        if (_clock.GetUtcNow() - timestamp > _maxDataAge)
+                        {
+                            StartCooldown(endpoint.Url);
+                            _logger.LogWarning("Overpass endpoint {Url} has data from {DataTimestamp}, trying next endpoint", endpoint.Url, timestamp);
+                            if (staleTimestamp == null || timestamp > staleTimestamp)
+                            {
+                                staleBody = body;
+                                staleTimestamp = timestamp;
+                            }
+                            continue;
+                        }
+                        _cooldownUntil.TryRemove(endpoint.Url, out _);
                         _logger.LogInformation("Overpass query answered by {Url} in {ElapsedMs} ms ({Length} chars)", endpoint.Url, stopwatch.ElapsedMilliseconds, body.Length);
                         return body;
                     }
@@ -127,17 +156,22 @@ namespace OV_DB.Services
                     _logger.LogWarning(ex, "Overpass endpoint {Url} failed, trying next endpoint", endpoint.Url);
                 }
             }
+            if (staleBody != null)
+            {
+                _logger.LogWarning("No Overpass endpoint with recent data answered, using data from {DataTimestamp}", staleTimestamp);
+                return staleBody;
+            }
             _logger.LogError("All eligible Overpass endpoints failed for query");
             return null;
         }
 
-        private static TimeSpan? GetRetryAfter(HttpResponseMessage response)
+        private TimeSpan? GetRetryAfter(HttpResponseMessage response)
         {
             var retryAfter = response.Headers.RetryAfter;
             if (retryAfter?.Delta is { } delta)
                 return delta;
             if (retryAfter?.Date is { } date)
-                return date - DateTimeOffset.UtcNow;
+                return date - _clock.GetUtcNow();
             return null;
         }
 
@@ -154,12 +188,12 @@ namespace OV_DB.Services
             || (int)statusCode >= 500;
 
         private bool IsCoolingDown(string url) =>
-            _cooldownUntil.TryGetValue(url, out var until) && until > DateTimeOffset.UtcNow;
+            _cooldownUntil.TryGetValue(url, out var until) && until > _clock.GetUtcNow();
 
         private void StartCooldown(string url, TimeSpan? retryAfter = null)
         {
             var cooldown = retryAfter > TimeSpan.Zero ? retryAfter.Value : _failureCooldown;
-            _cooldownUntil[url] = DateTimeOffset.UtcNow.Add(cooldown);
+            _cooldownUntil[url] = _clock.GetUtcNow().Add(cooldown);
         }
     }
 }

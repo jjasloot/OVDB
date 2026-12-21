@@ -924,5 +924,9 @@
   "ROUTESLIST.FILTER_MISSING": "Needs attention",
   "ROUTESLIST.MISSING_OPERATOR": "No operator",
   "ROUTESLIST.MISSING_TYPE": "No type",
-  "ROUTESLIST.MISSING_TRIPS": "No trips"
+  "ROUTESLIST.MISSING_TRIPS": "No trips",
+  "STATIONIMPORT.RESULT": "{{added}} added, {{existing}} already known.",
+  "STATIONIMPORT.DATA_FROM": "OpenStreetMap data from {{date}}.",
+  "STATIONIMPORT.FAILED": "Import failed: OpenStreetMap could not be read. Try again later.",
+  "STATIONIMPORT.NOT_FOUND": "No named station with this id in the OpenStreetMap data."
 }

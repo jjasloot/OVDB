@@ -49,7 +49,7 @@ namespace OV_DB.Services
                     {
                         // Never let one region's failure kill the queue loop for good.
                         logger.LogError(ex, "Failed to update region {RegionId}; continuing with the queue", regionId);
-                        await hubContext.Clients.All.SendAsync(MapGenerationHub.RegionStationUpdateMethod, regionId, 100, cancellationToken);
+                        await hubContext.Clients.All.SendAsync(MapGenerationHub.RegionStationUpdateMethod, regionId, 100, new StationImportResult(), cancellationToken);
                     }
                 }
                 else
@@ -85,8 +85,14 @@ namespace OV_DB.Services
                 list = await GetStationListAsync(regionOSMId, cancellationToken);
             }
 
-            if (!string.IsNullOrWhiteSpace(list))
+            var result = new StationImportResult();
+            if (string.IsNullOrWhiteSpace(list))
             {
+                logger.LogError("No Overpass endpoint answered for the stations of region {RegionId}", regionId);
+            }
+            else
+            {
+                result.DataTimestamp = OverpassResponse.FindDataTimestamp(list);
                 await hubContext.Clients.All.SendAsync(MapGenerationHub.RegionStationUpdateMethod, regionId, 20);
                 var parsedList = JsonConvert.DeserializeObject<OSMStationList>(list);
 
@@ -98,7 +104,15 @@ namespace OV_DB.Services
                 var totalCount = parsedList.Elements.Count;
                 foreach (var station in parsedList.Elements)
                 {
-                    await OsmStationImport.UpsertAsync(dbContext, existingStations, station, stationRegionsService);
+                    switch (await OsmStationImport.UpsertAsync(dbContext, existingStations, station, stationRegionsService))
+                    {
+                        case StationUpsertOutcome.Added:
+                            result.Added++;
+                            break;
+                        case StationUpsertOutcome.Existing:
+                            result.Existing++;
+                            break;
+                    }
 
                     processedStations++;
                     var newProgress = ((processedStations * 78) / totalCount) + 20;
@@ -109,10 +123,12 @@ namespace OV_DB.Services
 
                     }
                 }
+                await dbContext.SaveChangesAsync(cancellationToken);
+                result.Success = true;
+                logger.LogInformation("Imported stations of region {RegionId}: {Added} added, {Existing} existing, OpenStreetMap data from {DataTimestamp}", regionId, result.Added, result.Existing, result.DataTimestamp);
             }
-            await dbContext.SaveChangesAsync(cancellationToken);
 
-            await hubContext.Clients.All.SendAsync(MapGenerationHub.RegionStationUpdateMethod, regionId, 100, cancellationToken);
+            await hubContext.Clients.All.SendAsync(MapGenerationHub.RegionStationUpdateMethod, regionId, 100, result, cancellationToken);
         }
 
         public Task StopAsync(CancellationToken cancellationToken)

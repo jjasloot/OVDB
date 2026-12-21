@@ -18,7 +18,8 @@ import { ApiService } from "src/app/services/api.service";
 import { RegionsService } from "src/app/services/regions.service";
 import { TranslationService } from "src/app/services/translation.service";
 import { LeafletModule } from "@bluehalo/ngx-leaflet";
-import { KeyValuePipe, NgClass } from "@angular/common";
+import { HttpErrorResponse } from "@angular/common/http";
+import { DatePipe, KeyValuePipe, NgClass } from "@angular/common";
 import { MatProgressSpinner } from "@angular/material/progress-spinner";
 import { MatExpansionPanel, MatExpansionPanelHeader } from "@angular/material/expansion";
 import { MatButton, MatIconButton } from "@angular/material/button";
@@ -29,9 +30,12 @@ import { FormsModule } from "@angular/forms";
 import { MatIcon } from "@angular/material/icon";
 import { MatSelect } from "@angular/material/select";
 import { MatOption } from "@angular/material/core";
+import { StationImportResult } from "src/app/models/station-import-result.model";
 import { SignalRService } from "src/app/services/signal-r.service";
 import { MapTileLayersService } from "src/app/services/map-tile-layers.service";
 import { MatChip } from "@angular/material/chips";
+import { MatSnackBar } from "@angular/material/snack-bar";
+import { TranslateModule, TranslateService } from "@ngx-translate/core";
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { createMarkerClusterGroup } from "src/app/leaflet-markercluster-loader";
 @Component({
@@ -59,6 +63,8 @@ import { createMarkerClusterGroup } from "src/app/leaflet-markercluster-loader";
     MatOption,
     MatChip,
     KeyValuePipe,
+    DatePipe,
+    TranslateModule,
   ]
 })
 export class AdminStationsMapComponent implements OnInit {
@@ -67,6 +73,8 @@ export class AdminStationsMapComponent implements OnInit {
   private apiService = inject(ApiService);
   private cd = inject(ChangeDetectorRef);
   private route = inject(ActivatedRoute);
+  private snackBar = inject(MatSnackBar);
+  private translateService = inject(TranslateService);
 
   regionsService = inject(RegionsService);
   translationService = inject(TranslationService);
@@ -109,11 +117,13 @@ export class AdminStationsMapComponent implements OnInit {
   loading = true;
 
   progressUpdates: Record<number, number> = {};
+  importResults: Record<number, StationImportResult | undefined> = {};
 
 
   constructor() {
     this.signalRService.stationUpdates$.pipe(takeUntilDestroyed()).subscribe(update => {
       this.progressUpdates[update.regionId] = update.percentage;
+      this.importResults[update.regionId] = update.result;
       if (update.percentage >= 100) {
         this.getData();
       }
@@ -276,9 +286,15 @@ export class AdminStationsMapComponent implements OnInit {
     // whitespace would 404 instead of importing.
     const osmId = this.selectedNewStationId?.trim();
     if (!osmId) return;
-    this.apiService.importStation(osmId).subscribe(() => {
-      this.getData();
-      this.selectedNewStationId = undefined;
+    this.apiService.importStation(osmId).subscribe({
+      next: () => {
+        this.getData();
+        this.selectedNewStationId = undefined;
+      },
+      error: (error: HttpErrorResponse) => {
+        const key = error.status === 404 ? "STATIONIMPORT.NOT_FOUND" : "STATIONIMPORT.FAILED";
+        this.snackBar.open(this.translateService.instant(key), undefined, { duration: 5000 });
+      },
     });
   }
 
