@@ -61,10 +61,7 @@ public sealed class SegmentGrid
                 foreach (var index in list)
                 {
                     var s = _segments[index];
-                    double dx = s.Bx - s.Ax, dy = s.By - s.Ay;
-                    var t = Math.Clamp(((p.X - s.Ax) * dx + (p.Y - s.Ay) * dy) / (dx * dx + dy * dy), 0, 1);
-                    double x = s.Ax + t * dx, y = s.Ay + t * dy;
-                    var distance = Math.Sqrt((p.X - x) * (p.X - x) + (p.Y - y) * (p.Y - y));
+                    var distance = DistanceTo(s, p, out var x, out var y);
                     if (distance > best || (hit != null && distance >= best))
                         continue;
                     if (AngleBetween(bearing, s.Bearing) > maxAngle || (ownerFilter != null && !ownerFilter(s.Owner)))
@@ -74,6 +71,36 @@ public sealed class SegmentGrid
                 }
             }
         return hit;
+    }
+
+    /// <summary>Per owner, the distance to its nearest segment that runs in about the same direction.</summary>
+    public void NearestPerOwner(Coordinate p, double maxDistance, double bearing, double maxAngle, Dictionary<int, double> distances)
+    {
+        distances.Clear();
+        for (var cx = Cell(p.X - maxDistance); cx <= Cell(p.X + maxDistance); cx++)
+            for (var cy = Cell(p.Y - maxDistance); cy <= Cell(p.Y + maxDistance); cy++)
+            {
+                if (!_cells.TryGetValue((cx, cy), out var list))
+                    continue;
+                foreach (var index in list)
+                {
+                    var s = _segments[index];
+                    var distance = DistanceTo(s, p, out _, out _);
+                    if (distance > maxDistance || AngleBetween(bearing, s.Bearing) > maxAngle)
+                        continue;
+                    if (!distances.TryGetValue(s.Owner, out var known) || distance < known)
+                        distances[s.Owner] = distance;
+                }
+            }
+    }
+
+    private static double DistanceTo(Segment s, Coordinate p, out double x, out double y)
+    {
+        double dx = s.Bx - s.Ax, dy = s.By - s.Ay;
+        var t = Math.Clamp(((p.X - s.Ax) * dx + (p.Y - s.Ay) * dy) / (dx * dx + dy * dy), 0, 1);
+        x = s.Ax + t * dx;
+        y = s.Ay + t * dy;
+        return Math.Sqrt((p.X - x) * (p.X - x) + (p.Y - y) * (p.Y - y));
     }
 
     /// <summary>Direction of a segment in degrees, ignoring which way it is drawn (0–180).</summary>

@@ -191,6 +191,50 @@ public class NetworkCoverageTests
         Assert.InRange(world.CoveredKm(_ => true, ride) / 5, atLeast, 1.01);
     }
 
+    [Theory]
+    [InlineData(3, 100)]
+    [InlineData(5, 100)]
+    [InlineData(5, 15)]
+    public void NoisyGpsRecording_StaysOnItsLine_WithAnotherBesideIt(double sigmaM, double spacingM)
+    {
+        // Judged point by point, such a recording is divided between the two lines.
+        var random = new Random(1);
+        double drift = 0, keep = Math.Exp(-spacingM / 200);
+        double Noise()
+        {
+            var gauss = Math.Sqrt(-2 * Math.Log(1 - random.NextDouble())) * Math.Cos(2 * Math.PI * random.NextDouble());
+            return drift = keep * drift + Math.Sqrt(1 - keep * keep) * sigmaM * gauss;
+        }
+        var world = new World().Track(1, Straight(0)).Track(2, Straight(12), "subway");
+        var ride = Ride(Enumerable.Range(0, (int)(5000 / spacingM) + 1).Select(i => (i * spacingM, Noise())).ToArray());
+
+        Assert.InRange(world.CoveredKm(e => e.Kind == TrackKind.Rail, ride), 4.8, 5.05);
+        Assert.InRange(world.CoveredKm(e => e.Kind == TrackKind.Subway, ride), 0, 0.1);
+    }
+
+    [Fact]
+    public void ChangingLinesBetweenJunctions_IsFollowed()
+    {
+        // One recording: 2.5 km on the railway, then over to the metro beside it.
+        var world = new World().Track(1, Straight(0)).Track(2, Straight(20), "subway");
+        var ride = Ride((0, 0), (2500, 0), (2560, 20), (5000, 20));
+
+        Assert.InRange(world.CoveredKm(e => e.Kind == TrackKind.Rail, ride), 2.4, 2.65);
+        Assert.InRange(world.CoveredKm(e => e.Kind == TrackKind.Subway, ride), 2.35, 2.6);
+    }
+
+    [Fact]
+    public void TrackSwingingOutBriefly_CanStillBeRidden()
+    {
+        // A loop through a stop 150 m off the direct track: hiding it would leave the ride unrecorded.
+        (double, double)[] loop = [(0, 5), (2000, 5), (2150, 150), (2500, 150), (2650, 5), (5000, 5)];
+        var world = new World().Track(1, Straight(0)).Track(2, loop);
+        var direct = world.CoveredKm(_ => true, Ride((0, 0), (5000, 0)));
+
+        Assert.InRange(direct, 4.9, 5.05);
+        Assert.InRange(world.CoveredKm(_ => true, Ride((0, 0), (5000, 0)), Ride(loop)) - direct, 0.35, 0.9);
+    }
+
     [Fact]
     public void Junctions_DoNotEatIntoTheLine()
     {

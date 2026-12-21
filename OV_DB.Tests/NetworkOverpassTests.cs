@@ -125,4 +125,15 @@ public class NetworkOverpassTests
     [InlineData("[out:json];node(1);out;", "OSM")]
     public void QueryTimeout_PicksAClientThatWaitsLongEnough(string query, string expectedClient) =>
         Assert.Equal(expectedClient, OverpassService.ClientFor(query));
+
+    [Theory]
+    [InlineData("", false)]
+    [InlineData("{\"type\":\"way\",\"id\":1,\"nodes\":[1,2],\"tags\":{\"railway\":\"rail\"}},{\"type\":\"node\",\"id\":1,\"lat\":52,\"lon\":5}", false)]
+    [InlineData("{\"type\":\"way\",\"id\":1,\"nodes\":[1,2],\"tags\":{\"railway\":\"rail\"}},{\"type\":\"node\",\"id\":1,\"lat\":52,\"lon\":5},{\"type\":\"node\",\"id\":2,\"lat\":52,\"lon\":5.1}", true)]
+    public void EmptyOrCutShortTrack_IsNotPublished(string elements, bool usable)
+    {
+        using var stream = new System.IO.MemoryStream(System.Text.Encoding.UTF8.GetBytes("{\"elements\":[" + elements + "]}"));
+
+        Assert.Equal(usable, RegionNetworkAssemblyService.TrackProblem(OsmRailParser.Parse(stream)) == null);
+    }
 }

@@ -15,8 +15,9 @@ track green that was never ridden, which a high percentage does not show. Synthe
 code: a metro 8 m beside a ridden tram was 75 % covered, a separate line 6 or 12 m away 100 %, and
 the first 100–250 m of every branch the train rode past. So:
 
-1. **The nearest track wins (5.2).** A ride covers the line whose track it runs along, not every
-   line near it. Rail and urban rail compete with each other.
+1. **A ride is on one line at a time (5.2).** It covers the line whose track it runs along, not
+   every line near it. Rail and urban rail compete with each other. The route is followed as a
+   whole, so that a noisy recording doesn't hop between neighbours.
 2. **What counts as one line is decided on more than names (4.5).** Equivalent parallel tracks,
    such as the four between Utrecht and Amsterdam, are one line; riding any of them covers it.
    Tracks are only kept apart when OpenStreetMap says they are different lines.
@@ -225,7 +226,7 @@ Then, without synthesizing a centerline, per sample:
   middle and side-hops at transitions self-heal. The 15 m cap (tighter than hideDist) stops
   tram pairs on parallel streets from centerlining through the block between them.
 - **Smoothing:** flip runs < 150 m to their surroundings; flip interior *visible* runs < 1 km
-  that have shadow on both sides (corridor flicker — a partner weaving across hideDist as a
+  that have shadow on both sides, while the partner stays within 70 m (corridor flicker — a partner weaving across hideDist as a
   shared right-of-way narrows and widens; a genuine divergence ends at a junction instead).
 - Cut along the sample chain: visible runs (averaged) become edges, shadow runs disappear.
 - **Tracks.** After all cuts, every original track, visible or not, is divided over the final edges
@@ -303,6 +304,9 @@ track query allows Overpass 900 s; `OverpassService` routes queries whose `[time
 180 s through a separate `OSM-LongQuery` HttpClient (1020 s) instead of the shared 240 s one.
 Data more than 7 days old is refused as well: a mirror that had silently stopped updating in July
 2026 kept answering normally, and a network is kept for months.
+Track data without any track, or with ways whose nodes are missing, fails the run and is thrown away:
+a server that doesn't know the area answers with nothing and no error, and publishing that would
+replace a good network by an empty one.
 
 ### 4.10 Regions within regions
 
@@ -336,9 +340,10 @@ Service `NetworkMatchService` plus a hosted queue `NetworkMatchQueueService` wit
 | Constant | Value | Why |
 |---|---|---|
 | `ToleranceM` | **15 m** | A route this near its track covers it outright. Most are drawn on OSM geometry and lie exactly on it. |
-| `StrayToleranceM` | 40 m, for up to ~500 m | GPS recordings wander. A stray stretch counts only between stretches that are within 15 m, and never when another line is nearer. |
+| `StrayToleranceM` | 40 m, for up to ~500 m | GPS recordings wander. A stray stretch counts only between stretches that are within 15 m, and only on the line the route is following. |
 | `MaxAngleDeg` | 35° | A route runs along a track, not across it. |
-| `NearerM` | 0.5 m | How much nearer another line has to be to win; also covers rounding in route coordinates. |
+| `SwitchCost` | 50 | `LineFollower`: how much evidence it takes to change lines away from a junction. 10 and 25 hopped more and found no more (8.1). |
+| `AtEndM` | 50 m | `LineFollower`: this near both edges' ends, changing from one to the other is free. |
 | `SampleSpacingM` | 25 m | The lattice. Shared by assembly (`SampleCount`) and matching. |
 | `MinStoredSamples` | 4 | Rows exist from ~100 m of coverage; crossings store nothing. An edge with fewer samples (a sub-50 m connector) stores a row when every sample is covered, or completion could never reach 100%. |
 
@@ -352,20 +357,23 @@ edges of an assembled region together, so that they can compete.
 
 ```
 if !route.RouteType.MatchesRailNetworks: nothing to do
-candidates = edges near any 5 km window of the route
-             (never the whole route envelope: a cross-country route's box covers half the net)
-for each candidate edge, for each sample on its lattice (4.8):
-    d = distance from the edge's nearest track there to the route, where they run the same way
-    if d > 40 m: not covered
-    if, seen from that point on the route, another edge's track running the same way
-       is more than 0.5 m nearer: not covered                    // the ride was on that one
-    covered if d <= 15 m, stray otherwise
-stray runs of at most 20 samples between covered ones become covered
+// Which line is it on? (LineFollower)
+for each point of the route, every 25 m: the edges with a track within 40 m running the same way
+choose one edge per point so that the whole route costs least (Viterbi):
+    cost of a point  = (distance / sigma)^2 / 2, at most 50
+                       sigma = 1.5 x the route's median distance to track, 0.5-8 m:
+                       a route drawn on the tracks simply gets the nearest at every point
+    cost of a change = 50, or nothing where both edges end nearby
+// What did it cover there?
+for each chosen edge, for each sample on its lattice (4.8):
+    d = distance from the edge's nearest track there to the part of the route on that edge
+    covered if d <= 15 m, stray if d <= 40 m
+stray runs of at most 20 samples beside covered ones become covered, and so does one missed sample
 store the row if at least 4 samples are covered (all of them on an edge shorter than that)
 ```
 
-Known limit: a noisy GPS recording of a line with another line 6 m beside it is divided between the
-two. Routes drawn on OSM geometry don't have this problem.
+Known limit: a poor recording (10 m off on average) of a line with another a few metres beside it
+can still follow the wrong one. Routes drawn on OSM geometry don't have this problem.
 
 ### 5.3 Work items
 
@@ -516,6 +524,28 @@ From track to coverage (`NetworkCoverageTests`), including what must **not** tur
 line 6, 12 or 18 m beside a ridden one, a metro beside a tram, a tram beside a railway, a branch
 beyond its first metres. Four equivalent tracks are one line whichever is ridden; junctions cost no
 length; GPS noise up to 12 m; provinces add up to the country; taking a ride away uncovers its track.
+
+### 8.1 Real track (21 Dec 2026)
+
+Overpass wasn't reachable, so the track came from the Overture Maps release of 16 Dec 2026, which is
+OSM data without `ref` and route relations. Journeys were random walks through the connected track,
+so the right answer is known. "Found": the part of the journeys that turned green. "Wrong": green
+that wasn't ridden, as a share of the distance travelled. The worst figure of the areas and modes:
+
+| Route | Found, first v3 | Found, now | Wrong, first v3 | Wrong, now |
+|---|---|---|---|---|
+| Drawn on the track | 98.9 % | 99.95 % | 1.4 % | 1.3 % |
+| Simplified to 10 m | 98.9 % | 99.95 % | 3.4 % | 2.3 % |
+| Recorded, 5 m off, a point every 80 m | 98.9 % | 99.95 % | 7.7 % | 3.4 % |
+| Recorded, 10 m off, a point every 80 m | 98.6 % | 99.3 % | 12.4 % | 7.3 % |
+| Recorded, 5 m off, a point every 15 m | not measured | 99.95 % | not measured | 4.3 % |
+
+What is wrongly green on exact routes is mostly 100-250 m at a junction, where both branches still
+share a path. The metro beside the railway in Amsterdam is the worst place for recordings. Riding
+every passenger track gives 99.99 %, so 100 % is within rounding of reachable.
+
+Not covered by this: `ref` (whether line numbers can be trusted is a vote among neighbouring tracks,
+which can go wrong in a small area with few double-track lines) and the real routes and percentages.
 
 The same can be done with real data, and is the best check after the first assembly: compare the
 completion with and without a period (`from`/`to`) and see whether what disappears is what was
@@ -676,8 +706,8 @@ decides for types without one.
 
 - **Matching on OSM way ids** instead of geometry: exact for routes drawn from OSM, but those ids are
   not stored on existing routes, ways are split and replaced over time, and GPS recordings have none.
-- **Full map matching (HMM)**: follows the whole trip through the track graph, which would solve the
-  noisy-GPS limit of 5.2. Worth it only if recordings become a large share of the routes.
+- **Full map matching (HMM)** through the track graph. 5.2 is the light version: the same idea, but
+  over nearby lines instead of a routable graph, so a gap in the track data can't break it.
 - **Completion per pair of stations**: easy to explain, but gives nothing for a stretch ridden
   halfway. Stations stay labels.
 - **Official network data** (ProRail, DB InfraGO): no common format across countries and no relation

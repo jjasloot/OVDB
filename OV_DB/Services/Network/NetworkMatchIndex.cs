@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using NetTopologySuite.Geometries;
-using NetTopologySuite.Index.Strtree;
 
 namespace OV_DB.Services.Network;
 
@@ -12,8 +11,9 @@ public sealed record MatchableEdge(long Id, LineString Geometry, int SampleCount
 /// <summary>
 /// One assembled region's edges (rail and urban together) prepared for matching. An edge is a line;
 /// its tracks are where the rails physically are. A route covers a sample of an edge when it runs
-/// along one of the edge's tracks there and no other line's track is nearer to it: being close is
-/// not enough, or a ride would also cover the line beside it. Pure geometry, no database.
+/// along one of the edge's tracks there and is not on another line at that point, which
+/// <see cref="LineFollower"/> decides: being close is not enough, or a ride would also cover the
+/// line beside it. Pure geometry, no database.
 /// </summary>
 public sealed class NetworkMatchIndex
 {
@@ -25,21 +25,16 @@ public sealed class NetworkMatchIndex
     private const int MaxStraySamples = 20;
     /// <summary>A row exists from this many covered samples (~100 m).</summary>
     public const int MinStoredSamples = 4;
-    /// <summary>Another line has to be this much nearer to win; also the slack for rounding in route coordinates.</summary>
-    private const double NearerM = 0.5;
     /// <summary>A route runs along a track, not across it. Wide enough for coarsely drawn routes in curves.</summary>
     private const double MaxAngleDeg = 35;
     /// <summary>Tracks lie at most this far from the line they were merged into.</summary>
     public const double TrackReachM = 80;
-    private const double RouteWindowM = 5_000;
 
-    private readonly record struct Probe(Coordinate Point, double Bearing);
     private enum Sample : byte { None, Stray, Covered }
 
     private readonly long[] _edgeIds;
-    private readonly Probe[][][] _probes;      // per edge, per sample: its position on each track
-    private readonly STRtree<int> _tree = new();
-    private readonly SegmentGrid _tracks = new();
+    private readonly Coordinate[][][] _probes;      // per edge, per sample: its position on each track
+    private readonly LineFollower _follower;
 
     public NetworkGeo.LocalProjection Projection { get; }
     public int EdgeCount => _edgeIds.Length;
@@ -48,7 +43,9 @@ public sealed class NetworkMatchIndex
     {
         Projection = projection;
         _edgeIds = new long[edges.Count];
-        _probes = new Probe[edges.Count][][];
+        _probes = new Coordinate[edges.Count][][];
+        var allTracks = new SegmentGrid();
+        var ends = new (Coordinate, Coordinate)[edges.Count];
         for (var i = 0; i < edges.Count; i++)
         {
             var edge = edges[i];
@@ -58,15 +55,12 @@ public sealed class NetworkMatchIndex
                 ? [line]
                 : edge.Tracks.Geometries.Select(g => projection.Project(g.Coordinates)).ToList();
             foreach (var track in tracks)
-                _tracks.Add(track, i);
+                allTracks.Add(track, i);
 
             _probes[i] = BuildProbes(line, edge.SampleCount, tracks);
-            var envelope = ParallelDedup.EnvelopeOf(line);
-            foreach (var probe in _probes[i].SelectMany(p => p))
-                envelope.ExpandToInclude(probe.Point);
-            _tree.Insert(envelope, i);
+            ends[i] = (line[0], line[^1]);
         }
-        _tree.Build();
+        _follower = new LineFollower(allTracks, ends);
     }
 
     /// <summary>
@@ -79,15 +73,11 @@ public sealed class NetworkMatchIndex
         if (routeGeometry == null || routeGeometry.Coordinates.Length < 2)
             return result;
 
-        var routeCoords = Projection.Project(routeGeometry.Coordinates);
-        var route = new SegmentGrid();
-        route.Add(routeCoords, 0);
-
-        foreach (var edge in Candidates(routeCoords))
+        foreach (var (edge, part) in _follower.Follow(Projection.Project(routeGeometry.Coordinates), StrayToleranceM, MaxAngleDeg))
         {
             var samples = new Sample[_probes[edge].Length];
             for (var s = 0; s < samples.Length; s++)
-                samples[s] = Judge(edge, _probes[edge][s], route);
+                samples[s] = Judge(_probes[edge][s], part);
             var bits = Bridge(samples);
             if (IsStored(NetworkLattice.PopCount(bits), bits.Length))
                 result[_edgeIds[edge]] = bits;
@@ -95,64 +85,42 @@ public sealed class NetworkMatchIndex
         return result;
     }
 
-    /// <summary>Edges near the route, by windows along it and never by its whole envelope: a cross-country route's box covers half the network.</summary>
-    private HashSet<int> Candidates(Coordinate[] route)
+    /// <summary>How near the route comes to the edge's tracks at one sample. Which way it runs has been settled by then.</summary>
+    private static Sample Judge(Coordinate[] probes, SegmentGrid route)
     {
-        var candidates = new HashSet<int>();
-        var window = new Envelope(route[0]);
-        var windowM = 0d;
-        for (var i = 1; i < route.Length; i++)
-        {
-            window.ExpandToInclude(route[i]);
-            windowM += route[i - 1].Distance(route[i]);
-            if (windowM >= RouteWindowM || i == route.Length - 1)
-            {
-                window.ExpandBy(StrayToleranceM);
-                candidates.UnionWith(_tree.Query(window));
-                window = new Envelope(route[i]);
-                windowM = 0;
-            }
-        }
-        return candidates;
-    }
-
-    private Sample Judge(int edge, Probe[] probes, SegmentGrid route)
-    {
-        SegmentGrid.Hit? nearest = null;
+        var result = Sample.None;
         foreach (var probe in probes)
         {
-            var hit = route.Nearest(probe.Point, nearest?.Distance ?? StrayToleranceM, probe.Bearing, MaxAngleDeg);
-            if (hit != null && (nearest == null || hit.Value.Distance < nearest.Value.Distance))
-                nearest = hit;
+            if (route.Nearest(probe, StrayToleranceM, 0, 180) is not { } hit)
+                continue;
+            if (hit.Distance <= ToleranceM)
+                return Sample.Covered;
+            result = Sample.Stray;
         }
-        if (nearest is not { } mine)
-            return Sample.None;
-        // Seen from the route: is it running along another line instead? Never for a route that
-        // lies on this track, which is nearly all of them.
-        if (mine.Distance > NearerM
-            && _tracks.Nearest(mine.Point, mine.Distance - NearerM, mine.Bearing, MaxAngleDeg, owner => owner != edge) != null)
-            return Sample.None;
-        return mine.Distance <= ToleranceM ? Sample.Covered : Sample.Stray;
+        return result;
     }
 
-    /// <summary>Counts short stray stretches as covered where the route is on the track before or after them.</summary>
+    /// <summary>
+    /// Counts short stretches where the route strays as covered when it is on the track before or
+    /// after them, and a single sample it misses at a kink or at the very end of the edge.
+    /// </summary>
     private static bool[] Bridge(Sample[] samples)
     {
         var bits = samples.Select(s => s == Sample.Covered).ToArray();
         for (var i = 0; i < samples.Length;)
         {
-            if (samples[i] != Sample.Stray)
+            if (samples[i] == Sample.Covered)
             {
                 i++;
                 continue;
             }
             var j = i;
-            while (j < samples.Length && samples[j] == Sample.Stray)
-                j++;
-            var before = i == 0 || samples[i - 1] == Sample.Covered;
-            var after = j == samples.Length || samples[j] == Sample.Covered;
-            if (before && after && j - i <= MaxStraySamples && j - i < samples.Length)
-                Array.Fill(bits, true, i, j - i);
+            var strays = true;
+            for (; j < samples.Length && samples[j] != Sample.Covered; j++)
+                strays &= samples[j] == Sample.Stray;
+            var length = j - i;
+            if (length < samples.Length && length <= (strays ? MaxStraySamples : 1))
+                Array.Fill(bits, true, i, length);
             i = j;
         }
         return bits;
@@ -166,7 +134,7 @@ public sealed class NetworkMatchIndex
     internal static bool IsStored(int covered, int sampleCount) =>
         covered >= MinStoredSamples || (sampleCount < MinStoredSamples && covered == sampleCount && covered > 0);
 
-    private static Probe[][] BuildProbes(Coordinate[] line, int sampleCount, List<Coordinate[]> tracks)
+    private static Coordinate[][] BuildProbes(Coordinate[] line, int sampleCount, List<Coordinate[]> tracks)
     {
         var grid = new SegmentGrid();
         for (var t = 0; t < tracks.Count; t++)
@@ -178,15 +146,15 @@ public sealed class NetworkMatchIndex
         {
             // On the line itself, so this only asks for its direction here.
             var bearing = own.Nearest(sample, 1, 0, 90)?.Bearing ?? 0;
-            var probes = new List<Probe>(tracks.Count);
+            var probes = new List<Coordinate>(tracks.Count);
             for (var t = 0; t < tracks.Count; t++)
             {
                 var track = t;
                 if (grid.Nearest(sample, TrackReachM, bearing, MaxAngleDeg, owner => owner == track) is { } hit)
-                    probes.Add(new Probe(hit.Point, hit.Bearing));
+                    probes.Add(hit.Point);
             }
             // A bend or a gap in the tracks: fall back to the line, so that no sample is unreachable.
-            return probes.Count > 0 ? probes.ToArray() : [new Probe(sample, bearing)];
+            return probes.Count > 0 ? probes.ToArray() : [sample];
         }).ToArray();
     }
 }

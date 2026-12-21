@@ -178,6 +178,12 @@ public class RegionNetworkAssemblyService(
         OsmRailData track;
         await using (var stream = File.OpenRead(trackPath))
             track = OsmRailParser.Parse(stream);
+        if (TrackProblem(track) is { } trackProblem)
+        {
+            // Not kept, so that the next attempt asks Overpass again.
+            File.Delete(trackPath);
+            throw new InvalidOperationException($"The track data for {region.Name} is unusable: {trackProblem}");
+        }
         OsmRailData stops;
         await using (var stream = File.OpenRead(stopsPath))
             stops = OsmRailParser.Parse(stream);
@@ -471,6 +477,16 @@ public class RegionNetworkAssemblyService(
         }
         return true;
     }
+
+    /// <summary>
+    /// Why track data can't be what the region has, or null when it can. A server that doesn't know
+    /// the area answers with no elements and no error; publishing that would replace a good network
+    /// by an empty one.
+    /// </summary>
+    internal static string TrackProblem(OsmRailData track) =>
+        track.Ways.Count == 0 ? "there is no track in it"
+        : track.Ways.Any(w => w.NodeIds.Any(n => !track.Nodes.ContainsKey(n))) ? "it is cut short"
+        : null;
 
     private static readonly System.Text.RegularExpressions.Regex RemarkPattern =
         new("\"remark\"\\s*:\\s*\"([^\"]*)\"", System.Text.RegularExpressions.RegexOptions.Compiled);

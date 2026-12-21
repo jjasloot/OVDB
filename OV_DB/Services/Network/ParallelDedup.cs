@@ -30,10 +30,13 @@ public static class ParallelDedup
     private const int SmoothRunSamples = 6; // ~150 m
     /// <summary>
     /// A visible run with shadow on BOTH sides is corridor flicker — the partner track weaving
-    /// across the hide distance as a wide shared right-of-way narrows and widens. A genuine
-    /// divergence ends at a junction or edge end instead of re-entering shadow, so it is untouched.
+    /// across the hide distance as a wide shared right-of-way narrows and widens. Only while the
+    /// partner stays within FlickerReachM: a track that swings out further is a line of its own there,
+    /// and hiding it would leave nothing for a ride over it to cover.
     /// </summary>
     private const int VisibleFlickerSamples = 40; // ~1 km
+    /// <summary>Within <see cref="NetworkMatchIndex.TrackReachM"/>, so that hidden track is still attached to its partner.</summary>
+    private const double FlickerReachM = 70;
     private const double MinPieceKm = 0.05;
 
     private static readonly GeometryFactory Factory = new(new PrecisionModel(), 4326);
@@ -128,7 +131,8 @@ public static class ParallelDedup
             }
 
             SmoothRuns(shadow);
-            FlipInteriorVisibleRuns(shadow);
+            FlipInteriorVisibleRuns(shadow, s => candidates.Any(c => rank[c.Index] > rank[i]
+                && sampled[c.Index].Grid.Nearest(mine.Proj[s], FlickerReachM, mine.BearingDeg[s], AttachAngleDeg) != null));
             if (!shadow.Any(x => x))
             {
                 result.Add(MakeEdge(edges[i], adjustedGeo, 0, adjustedGeo.Length) ?? edges[i]);
@@ -252,7 +256,7 @@ public static class ParallelDedup
         }
     }
 
-    private static void FlipInteriorVisibleRuns(bool[] shadow)
+    private static void FlipInteriorVisibleRuns(bool[] shadow, Func<int, bool> partnerNearby)
     {
         var i = 0;
         while (i < shadow.Length)
@@ -260,7 +264,7 @@ public static class ParallelDedup
             var j = i;
             while (j < shadow.Length && shadow[j] == shadow[i])
                 j++;
-            if (!shadow[i] && i > 0 && j < shadow.Length && j - i < VisibleFlickerSamples)
+            if (!shadow[i] && i > 0 && j < shadow.Length && j - i < VisibleFlickerSamples && Enumerable.Range(i, j - i).All(partnerNearby))
             {
                 for (var k = i; k < j; k++)
                     shadow[k] = true;
