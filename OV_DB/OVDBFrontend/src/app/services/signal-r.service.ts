@@ -2,6 +2,7 @@ import { environment } from "src/environments/environment";
 import { HubConnection, HubConnectionBuilder } from "@microsoft/signalr";
 import { Injectable, inject } from "@angular/core";
 import { Subject } from "rxjs";
+import { StationImportResult } from "../models/station-import-result.model";
 import { AuthenticationService } from "./authentication.service";
 
 @Injectable({
@@ -14,7 +15,7 @@ export class SignalRService {
   public connected = false;
   updates$ = new Subject<{ requestIdentifier: string; percentage: number }>();
   regionUpdates$ = new Subject<{ regionId: number; percentage: number, updatedRoutes: number | null }>();
-  stationUpdates$ = new Subject<{ regionId: number; percentage: number }>();
+  stationUpdates$ = new Subject<{ regionId: number; percentage: number; result?: StationImportResult }>();
   connect() {
     if (this.connection) {
       return;
@@ -32,8 +33,8 @@ export class SignalRService {
     connection.on("RefreshRoutes", (regionId, percentage, updatedRoutes) => {
       this.regionUpdates$.next({ regionId, percentage, updatedRoutes });
     });
-    connection.on("RefreshStations", (regionId, percentage) => {
-      this.stationUpdates$.next({ regionId, percentage });
+    connection.on("RefreshStations", (regionId, percentage, result) => {
+      this.stationUpdates$.next({ regionId, percentage, result });
     });
     connection.onclose(() => (this.connected = false));
     this.startPromise = connection

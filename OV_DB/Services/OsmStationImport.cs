@@ -10,6 +10,14 @@ using OVDB_database.Models;
 
 namespace OV_DB.Services
 {
+    public enum StationUpsertOutcome
+    {
+        /// <summary>The node has no name or position.</summary>
+        Skipped,
+        Added,
+        Existing
+    }
+
     /// <summary>
     /// Copies OSM station nodes onto Station rows. Shared by the single-station import and the
     /// whole-region station update so the two cannot drift apart.
@@ -30,17 +38,19 @@ namespace OV_DB.Services
         }
 
         /// <summary>Creates or updates the station for one OSM node. Nodes without a name or position are skipped.</summary>
-        public static async Task UpsertAsync(OVDBDatabaseContext dbContext, Dictionary<long, Station> existing, OSMStationElement station, IStationRegionsService stationRegionsService)
+        public static async Task<StationUpsertOutcome> UpsertAsync(OVDBDatabaseContext dbContext, Dictionary<long, Station> existing, OSMStationElement station, IStationRegionsService stationRegionsService)
         {
             if (!station.Tags.TryGetValue("name", out var name) || string.IsNullOrWhiteSpace(name) || (station.Lat == 0 && station.Lon == 0))
             {
-                return;
+                return StationUpsertOutcome.Skipped;
             }
+            var outcome = StationUpsertOutcome.Existing;
             if (!existing.TryGetValue(station.Id, out var stationToUpdate))
             {
                 stationToUpdate = new Station { OsmId = station.Id };
                 dbContext.Add(stationToUpdate);
                 existing[station.Id] = stationToUpdate;
+                outcome = StationUpsertOutcome.Added;
             }
             stationToUpdate.Lattitude = station.Lat;
             stationToUpdate.Longitude = station.Lon;
@@ -54,6 +64,7 @@ namespace OV_DB.Services
             if (station.Tags.TryGetValue("usage", out var usage) && usage == "tourism")
                 stationToUpdate.Special = true;
             await stationRegionsService.AssignRegionsToStationCacheRegionsAsync(stationToUpdate);
+            return outcome;
         }
     }
 }

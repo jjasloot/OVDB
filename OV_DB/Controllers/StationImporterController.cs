@@ -1,4 +1,5 @@
 ﻿using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
@@ -55,15 +56,22 @@ namespace OV_DB.Controllers
                 list = await GetStationAsync(stationId);
             }
 
-            if (!string.IsNullOrWhiteSpace(list))
+            if (string.IsNullOrWhiteSpace(list))
             {
-                var parsedList = JsonConvert.DeserializeObject<OSMStationList>(list);
+                return StatusCode(StatusCodes.Status503ServiceUnavailable);
+            }
 
-                var existingStations = await OsmStationImport.LoadExistingAsync(dbContext, parsedList);
-                foreach (var station in parsedList.Elements)
-                {
-                    await OsmStationImport.UpsertAsync(dbContext, existingStations, station, stationRegionsService);
-                }
+            var parsedList = JsonConvert.DeserializeObject<OSMStationList>(list);
+            var existingStations = await OsmStationImport.LoadExistingAsync(dbContext, parsedList);
+            var imported = false;
+            foreach (var station in parsedList.Elements)
+            {
+                imported |= await OsmStationImport.UpsertAsync(dbContext, existingStations, station, stationRegionsService) != StationUpsertOutcome.Skipped;
+            }
+            if (!imported)
+            {
+                // The server does not have the node (yet), or it has no name.
+                return NotFound();
             }
             await dbContext.SaveChangesAsync();
 

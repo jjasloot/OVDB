@@ -924,5 +924,9 @@
   "ROUTESLIST.FILTER_MISSING": "Aandacht nodig",
   "ROUTESLIST.MISSING_OPERATOR": "Geen vervoerder",
   "ROUTESLIST.MISSING_TYPE": "Geen type",
-  "ROUTESLIST.MISSING_TRIPS": "Geen ritten"
+  "ROUTESLIST.MISSING_TRIPS": "Geen ritten",
+  "STATIONIMPORT.RESULT": "{{added}} toegevoegd, {{existing}} al bekend.",
+  "STATIONIMPORT.DATA_FROM": "OpenStreetMap-gegevens van {{date}}.",
+  "STATIONIMPORT.FAILED": "Import mislukt: OpenStreetMap kon niet worden gelezen. Probeer het later opnieuw.",
+  "STATIONIMPORT.NOT_FOUND": "Geen station met een naam gevonden voor dit id in de OpenStreetMap-gegevens."
 }
