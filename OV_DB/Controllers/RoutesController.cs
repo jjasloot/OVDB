@@ -8,6 +8,7 @@ using OV_DB.Helpers;
 using OV_DB.Mappings;
 using OV_DB.Models;
 using OV_DB.Services;
+using OV_DB.Services.Network;
 using OVDB_database.Database;
 using OVDB_database.Models;
 using SharpKml.Base;
@@ -305,11 +306,13 @@ namespace OV_DB.Controllers
             dbRoute.To = route.To;
             dbRoute.OverrideColour = route.OverrideColour;
             dbRoute.OperatingCompany = route.OperatingCompany;
+            var previousTypeId = dbRoute.RouteTypeId;
             // Route types belong to a user; someone else's type id is ignored, as in editmultiple.
             if (route.RouteTypeId == null || await _context.RouteTypes.AnyAsync(t => t.TypeId == route.RouteTypeId && t.UserId == userIdClaim))
             {
                 dbRoute.RouteTypeId = route.RouteTypeId;
             }
+            var typeChanged = dbRoute.RouteTypeId != previousTypeId;
             dbRoute.OverrideDistance = route.OverrideDistance;
             dbRoute.Operators = [];
             if (route.OperatorIds != null)
@@ -367,6 +370,10 @@ namespace OV_DB.Controllers
             try
             {
                 await _context.SaveChangesAsync();
+                // The type decides whether the route covers rail networks at all; nothing else this
+                // endpoint edits (names, maps, dates) changes the match rows, which are per route.
+                if (typeChanged)
+                    NetworkMatchQueueService.Queue.Enqueue(new RouteChanged(id));
             }
             catch (DbUpdateConcurrencyException)
             {
@@ -590,6 +597,8 @@ namespace OV_DB.Controllers
                 _context.Routes.Add(route);
             }
             await _context.SaveChangesAsync();
+            foreach (var route in routes)
+                NetworkMatchQueueService.Queue.Enqueue(new RouteChanged(route.RouteId));
             return routes;
         }
 
@@ -737,6 +746,8 @@ namespace OV_DB.Controllers
                 }
             }
             await _context.SaveChangesAsync();
+            foreach (var route in routes)
+                NetworkMatchQueueService.Queue.Enqueue(new RouteChanged(route.RouteId));
             return routes;
         }
 
@@ -800,6 +811,7 @@ namespace OV_DB.Controllers
             _context.Add(route);
 
             await _context.SaveChangesAsync();
+            NetworkMatchQueueService.Queue.Enqueue(new RouteChanged(route.RouteId));
             return new List<Route> { route };
         }
 
@@ -958,6 +970,11 @@ namespace OV_DB.Controllers
 
 
             await _context.SaveChangesAsync();
+            if (editMultiple.UpdateType)
+            {
+                foreach (var route in selectedRoutes)
+                    NetworkMatchQueueService.Queue.Enqueue(new RouteChanged(route.RouteId));
+            }
 
             return Ok();
         }
@@ -1143,8 +1160,11 @@ namespace OV_DB.Controllers
             {
                 return NotFound();
             }
-            await routeRegionsService.AssignRegionsToRouteAsync(route);
+            var updated = await routeRegionsService.AssignRegionsToRouteAsync(route);
             await _context.SaveChangesAsync();
+            // New regions may carry an assembled network the route has not been matched against.
+            if (updated)
+                NetworkMatchQueueService.Queue.Enqueue(new RouteChanged(route.RouteId));
             return Ok();
         }
 

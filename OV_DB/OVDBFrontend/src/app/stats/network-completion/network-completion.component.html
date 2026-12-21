@@ -1,0 +1,178 @@
+<div class="container">
+  @if (loading()) {
+    <div class="loading">
+      <mat-spinner diameter="40" />
+    </div>
+  } @else if (regions().length === 0) {
+    <mat-card appearance="outlined">
+      <mat-card-content>
+        <p>{{ 'STATS.NETWORK.NO_NETWORKS' | translate }}</p>
+      </mat-card-content>
+    </mat-card>
+  } @else {
+    <div class="pickers">
+      <mat-form-field appearance="outline" subscriptSizing="dynamic">
+        <mat-label>{{ 'STATS.NETWORK.REGION' | translate }}</mat-label>
+        <mat-select [value]="selectedRegionId()" (valueChange)="selectRegion($event)">
+          @for (region of regions(); track region.regionId) {
+            <mat-option [value]="region.regionId">{{ regionName(region) }}</mat-option>
+          }
+        </mat-select>
+      </mat-form-field>
+      <mat-button-toggle-group [value]="selectedMode()" (valueChange)="selectMode($event)" hideSingleSelectionIndicator>
+        @for (mode of availableModes(); track mode) {
+          <mat-button-toggle [value]="mode">
+            {{ (mode === NetworkMode.Rail ? 'STATS.NETWORK.RAIL' : 'STATS.NETWORK.URBAN_RAIL') | translate }}
+          </mat-button-toggle>
+        }
+      </mat-button-toggle-group>
+    </div>
+
+    @if (completion(); as completion) {
+      <div class="tiles">
+        <mat-card appearance="outlined" class="tile">
+          <mat-card-content>
+            <span class="value">{{ completion.percent | number: '1.1-1' }}%</span>
+            <span class="label">{{ 'STATS.NETWORK.PERCENT_LABEL' | translate }}</span>
+          </mat-card-content>
+        </mat-card>
+        <mat-card appearance="outlined" class="tile">
+          <mat-card-content>
+            <span class="value">{{ completion.coveredKm | number: '1.0-0' }} / {{ completion.totalKm | number: '1.0-0' }}</span>
+            <span class="label">{{ 'STATS.NETWORK.KM_RIDDEN' | translate }}</span>
+          </mat-card-content>
+        </mat-card>
+        @if (completion.bonusKm > 0) {
+          <mat-card appearance="outlined" class="tile">
+            <mat-card-content>
+              <span class="value">+{{ completion.bonusKm | number: '1.0-0' }}</span>
+              <span class="label">{{ 'STATS.NETWORK.BONUS' | translate }}</span>
+            </mat-card-content>
+          </mat-card>
+        }
+      </div>
+      @if (selectedRegion(); as region) {
+        @if (region.partsDone < region.partsTotal) {
+          <p class="caveat">{{ 'STATS.NETWORK.PARTIAL' | translate: { done: region.partsDone, total: region.partsTotal } }}</p>
+        }
+      }
+      @if (selectedNetwork(); as network) {
+        @if (!network.classifiedByRelations) {
+          <p class="caveat">{{ 'STATS.NETWORK.BY_TAGS' | translate }}</p>
+        }
+      }
+    }
+
+    <div class="map-container">
+      <div
+        class="map"
+        leaflet
+        [leafletOptions]="options"
+        [leafletLayers]="layers()"
+        [leafletLayersControl]="leafletLayersControl"
+        [leafletFitBounds]="bounds()"
+        (leafletMapReady)="onMapReady($event)"
+      ></div>
+      @if (loadingNetwork()) {
+        <div class="loading-indicator">
+          <mat-spinner diameter="40" />
+        </div>
+      }
+    </div>
+    <div class="legend">
+      <span><i class="swatch ridden"></i>{{ 'STATS.NETWORK.LEGEND_RIDDEN' | translate }}</span>
+      <span><i class="swatch missing"></i>{{ 'STATS.NETWORK.LEGEND_MISSING' | translate }}</span>
+      <span><i class="swatch bonus"></i>{{ 'STATS.NETWORK.LEGEND_BONUS' | translate }}</span>
+    </div>
+
+    @if (isAdmin) {
+      <mat-card appearance="outlined" class="curation">
+        <mat-card-title>{{ 'STATS.NETWORK.CURATION' | translate }}</mat-card-title>
+        <mat-card-content>
+          @if (selectedEdge(); as edge) {
+            <p class="selected-edge">
+              <b>{{ edge.name || ('STATS.NETWORK.UNNAMED' | translate) }}</b>
+              @if (edge.fromStation || edge.toStation) {
+                · {{ edge.fromStation ?? '…' }} – {{ edge.toStation ?? '…' }}
+              }
+              · {{ edge.lengthKm | number: '1.1-1' }} km
+              @if (!edge.isPassenger) {
+                · <i>{{ 'STATS.NETWORK.NON_PASSENGER' | translate }}</i>
+              }
+            </p>
+            <div class="actions">
+              <button mat-stroked-button [disabled]="overriding()" (click)="applyOverride(NetworkOverrideKind.Excluded)">
+                {{ 'STATS.NETWORK.EXCLUDE' | translate }}
+              </button>
+              <button mat-stroked-button [disabled]="overriding()" (click)="applyOverride(NetworkOverrideKind.ForceRail)">
+                {{ 'STATS.NETWORK.FORCE_RAIL' | translate }}
+              </button>
+              <button mat-stroked-button [disabled]="overriding()" (click)="applyOverride(NetworkOverrideKind.ForceUrbanRail)">
+                {{ 'STATS.NETWORK.FORCE_URBAN' | translate }}
+              </button>
+              @if (!edge.isPassenger) {
+                <button mat-stroked-button [disabled]="overriding()" (click)="applyOverride(NetworkOverrideKind.CountAsPassenger)">
+                  {{ 'STATS.NETWORK.COUNT_PASSENGER' | translate }}
+                </button>
+              }
+              <button mat-button (click)="selectedEdge.set(null)">{{ 'STATS.NETWORK.DESELECT' | translate }}</button>
+            </div>
+          } @else {
+            <p class="hint">{{ 'STATS.NETWORK.SELECT_EDGE_HINT' | translate }}</p>
+          }
+          @if (overrideGroups().length > 0) {
+            <ul class="overrides">
+              @for (group of overrideGroups(); track group.regionId + '|' + group.kind + group.createdAt) {
+                <li>
+                  <span>
+                    {{ overrideKindLabel(group.kind) | translate }} ·
+                    {{ 'STATS.NETWORK.WAYS' | translate: { count: group.osmWayIds.length } }} ·
+                    {{ group.createdAt | date: 'short' }}
+                  </span>
+                  <button
+                    mat-icon-button
+                    [disabled]="overriding()"
+                    (click)="removeOverrideGroup(group)"
+                    [attr.aria-label]="'STATS.NETWORK.REMOVE' | translate"
+                  >
+                    <mat-icon fontIcon="undo" />
+                  </button>
+                </li>
+              }
+            </ul>
+          }
+          @if (gaps().length > 0) {
+            <h3>{{ 'STATS.NETWORK.GAPS' | translate }}</h3>
+            <p class="hint">{{ 'STATS.NETWORK.GAPS_HINT' | translate }}</p>
+            <ul class="missing">
+              @for (gap of gaps(); track $index) {
+                <li>
+                  <button type="button" class="run" (click)="focusStretch(gap)">{{ gapLabel(gap) }}</button>
+                  <span class="km">{{ gap.lengthKm | number: '1.1-1' }} km</span>
+                </li>
+              }
+            </ul>
+          }
+        </mat-card-content>
+      </mat-card>
+    }
+
+    <mat-card appearance="outlined">
+      <mat-card-title>{{ 'STATS.NETWORK.MISSING' | translate }}</mat-card-title>
+      <mat-card-content>
+        @if (missing().length === 0) {
+          <p>{{ 'STATS.NETWORK.NONE_MISSING' | translate }}</p>
+        } @else {
+          <ul class="missing">
+            @for (run of missing(); track $index) {
+              <li>
+                <button type="button" class="run" (click)="focusStretch(run)">{{ runLabel(run) }}</button>
+                <span class="km">{{ run.missingKm | number: '1.1-1' }} km</span>
+              </li>
+            }
+          </ul>
+        }
+      </mat-card-content>
+    </mat-card>
+  }
+</div>

@@ -1,3 +1,4 @@
+using OV_DB.Services.Network;
 #nullable enable
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.EntityFrameworkCore;
@@ -276,6 +277,12 @@ public class ChangeTools(
         catch (DbUpdateConcurrencyException)
         {
             throw new McpException("This change was being applied by another call at the same moment. It was saved once; list_changes shows it.");
+        }
+
+        // Only now is the route committed, and visible to the queue.
+        if (kind is ImportRouteChange && output.RouteId is { } routeId)
+        {
+            NetworkMatchQueueService.Queue.Enqueue(new RouteChanged(routeId));
         }
 
         output.ChangeId = change.Id.ToString();

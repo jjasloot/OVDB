@@ -1,3 +1,4 @@
+import { HttpErrorResponse } from "@angular/common/http";
 import { Component, OnInit, inject, ChangeDetectionStrategy } from "@angular/core";
 import { MatDialog } from "@angular/material/dialog";
 import { MatSnackBar } from "@angular/material/snack-bar";
@@ -14,6 +15,9 @@ import { MatFormField, MatLabel } from "@angular/material/form-field";
 import { MatInput } from "@angular/material/input";
 import { MatTooltip } from "@angular/material/tooltip";
 import { FormsModule } from "@angular/forms";
+import { NetworkCompletionService } from "src/app/services/network-completion.service";
+import { TranslateModule, TranslateService } from "@ngx-translate/core";
+import { NetworkStatus } from "src/app/models/network-completion.model";
 
 @Component({
   selector: "app-administrator-regions",
@@ -34,7 +38,8 @@ import { FormsModule } from "@angular/forms";
     MatLabel,
     MatInput,
     MatTooltip,
-    FormsModule
+    FormsModule,
+    TranslateModule
   ]
 })
 export class AdministratorRegionsComponent implements OnInit {
@@ -46,6 +51,13 @@ export class AdministratorRegionsComponent implements OnInit {
   regions!: Region[];
   progressUpdates: Record<number, number> = {};
   updateResult: Record<number, number> = {};
+  /** Rail network assembly progress per region (docs/region-network-completion.md). */
+  networkProgress: Record<number, number> = {};
+  /** Why the last network assembly of a region failed; absent when it succeeded. */
+  networkError: Record<number, string> = {};
+
+  private networkService = inject(NetworkCompletionService);
+  private translateService = inject(TranslateService);
 
   constructor() {
     this.signalRService.regionUpdates$.pipe(takeUntilDestroyed()).subscribe((update) => {
@@ -53,6 +65,38 @@ export class AdministratorRegionsComponent implements OnInit {
       if (update.updatedRoutes != null) {
         this.updateResult[update.regionId] = update.updatedRoutes;
       }
+    });
+    this.signalRService.networkUpdates$.pipe(takeUntilDestroyed()).subscribe((update) => {
+      this.networkProgress[update.regionId] = update.percentage;
+      if (update.percentage === 0) {
+        delete this.networkError[update.regionId];
+      }
+      if (update.percentage >= 100) {
+        // 100 also ends a failed run; the status says which, and why.
+        this.networkService.status(update.regionId).subscribe({
+          next: (rows) => {
+            const failed = rows.find((r) => r.status === NetworkStatus.Failed);
+            if (failed) {
+              this.networkError[update.regionId] = failed.error ?? "";
+            } else {
+              delete this.networkError[update.regionId];
+            }
+          },
+          error: () => undefined,
+        });
+      }
+    });
+  }
+
+  assembleNetwork(regionId: number, refresh = false) {
+    this.networkService.assemble(regionId, refresh).subscribe({
+      next: () => this.snackBar.open(this.translateService.instant("STATS.NETWORK.QUEUED"), undefined, { duration: 3000 }),
+      error: (err: HttpErrorResponse) =>
+        this.snackBar.open(
+          err.status === 409
+            ? this.translateService.instant("STATS.NETWORK.PART_OF", { region: err.error })
+            : this.translateService.instant("STATS.NETWORK.QUEUE_FAILED"),
+          undefined, { duration: 5000 }),
     });
   }
 

@@ -12,6 +12,7 @@ using OV_DB.Enum;
 using OV_DB.Helpers;
 using OV_DB.Models;
 using OV_DB.Services;
+using OV_DB.Services.Network;
 using OVDB_database.Database;
 using OVDB_database.Models;
 
@@ -97,7 +98,9 @@ namespace OV_DB.Controllers
             }
             // On the user's default map and without a type, as always: the route editor that
             // opens next is where the rest is filled in.
-            return Ok(await routeImportService.ImportAsync(userIdClaim, line));
+            var route = await routeImportService.ImportAsync(userIdClaim, line);
+            NetworkMatchQueueService.Queue.Enqueue(new RouteChanged(route.RouteId));
+            return Ok(route);
         }
     }
 }
